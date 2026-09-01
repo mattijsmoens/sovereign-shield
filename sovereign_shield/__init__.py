@@ -43,4 +43,4 @@ __all__ = [
     "MultiModalFilter",
     "TruthGuard",
 ]
-__version__ = "3.4.4"
+__version__ = "3.4.5"
