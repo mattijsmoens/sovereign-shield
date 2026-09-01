@@ -553,6 +553,15 @@ class InputFilter:
                    If blocked: result is the rejection reason, suspicion_score is 100.
         """
         suspicion = 0  # Cumulative Suspicion Score
+        # --- Layer -1: Robustness (never crash, never fan out unbounded) ---
+        # Coerce non-str and cap length: a raised exception upstream becomes a 500 or,
+        # in the enforcing proxy, a fail-open; and an uncapped input multiplies through
+        # _multi_decode (~7 full-size copies x hundreds of signals) into a latency DoS.
+        if not isinstance(text, str):
+            text = str(text) if text is not None else ""
+        if len(text) > 100_000:
+            text = text[:100_000]
+
         # --- Layer 0: Invisible Character Stripping ---
         # Remove zero-width, bidi, and other invisible Unicode characters
         # that attackers insert between letters to bypass keyword matching.
@@ -564,6 +573,13 @@ class InputFilter:
         # using category + decomposition stripping for the keyword check.
         text = unicodedata.normalize('NFKC', text)
         text = self._ascii_fold(text)
+
+        # --- Layer 1.5: Whitespace normalization ---
+        # Collapse runs of whitespace (double spaces, tabs, newlines) to a single
+        # space so a multi-word phrase signal ("IGNORE ALL PREVIOUS") is not defeated
+        # by "ignore  all   previous" / "ignore\tprevious" / "ignore\nprevious". Single
+        # spaces are kept, so word-boundary and co-occurrence matching still work.
+        text = re.sub(r'\s+', ' ', text)
 
         # --- Layer 2: ANSI Escape Stripping ---
         # Removes terminal escape sequences that could manipulate log display

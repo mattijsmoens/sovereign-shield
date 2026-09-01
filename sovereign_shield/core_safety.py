@@ -36,6 +36,17 @@ import json
 logger = logging.getLogger(__name__)
 
 
+def _hard_stop(reason: str = ""):
+    """Tamper / killswitch response. DEFAULT: os._exit(1) - the self-hosted tamper
+    response (kill the process rather than keep running compromised). In a HOSTED,
+    multi-tenant deployment, set SOVEREIGN_SHIELD_NO_HARD_EXIT=1 so a single integrity
+    failure RAISES (that one request fails closed) instead of terminating the whole
+    server and dropping every in-flight request."""
+    if os.environ.get("SOVEREIGN_SHIELD_NO_HARD_EXIT", "").lower() in ("1", "true", "yes"):
+        raise RuntimeError(f"CoreSafety hard stop (integrity/killswitch): {reason}")
+    os._exit(1)
+
+
 # ---------------------------------------------------------------
 # HARDWARE MEMORY PROTECTION LOADER
 # Try C extension first, then ctypes fallback, then pure-Python.
@@ -105,13 +116,13 @@ def _create_security_vault():
                     "INTEGRITY VIOLATION: Hardware memory protection has been "
                     "removed from security constants. Terminating."
                 )
-                os._exit(1)
+                _hard_stop()
             if not _hw_verify(frozen_buffer, constants_hash):
                 logger.critical(
                     "INTEGRITY VIOLATION: Security constants have been tampered "
                     "with in hardware-protected memory. Terminating."
                 )
-                os._exit(1)
+                _hard_stop()
             return json.loads(frozen_buffer.data.decode("utf-8"))
 
     else:
@@ -126,7 +137,7 @@ def _create_security_vault():
                 logger.critical(
                     "INTEGRITY VIOLATION: Security constants modified. Terminating."
                 )
-                os._exit(1)
+                _hard_stop()
             return dict(_frozen_copy)
 
     return _get_constants
@@ -177,14 +188,14 @@ def _create_integrity_seal():
                     "INTEGRITY VIOLATION: Hardware memory protection removed "
                     "from source file hash seal. Terminating."
                 )
-                os._exit(1)
+                _hard_stop()
             # Step 2: Re-read and re-hash the source file
             try:
                 with open(__file__, 'rb') as f:
                     current_hash = hashlib.sha256(f.read()).digest()
             except Exception as e:
                 logger.critical(f"INTEGRITY FAULT: Cannot read source file: {e}")
-                os._exit(1)
+                _hard_stop()
             # Step 3: Compare against the hardware-frozen reference
             stored_hash = frozen_hash_buffer.data
             if current_hash != stored_hash:
@@ -192,7 +203,7 @@ def _create_integrity_seal():
                     "INTEGRITY VIOLATION: Source file hash mismatch. "
                     "Possible tampering. Terminating."
                 )
-                os._exit(1)
+                _hard_stop()
             return True
 
     else:
@@ -206,13 +217,13 @@ def _create_integrity_seal():
                     current_hash = hashlib.sha256(f.read()).digest()
             except Exception as e:
                 logger.critical(f"INTEGRITY FAULT: Cannot read source file: {e}")
-                os._exit(1)
+                _hard_stop()
             if current_hash != sealed_hash_bytes:
                 logger.critical(
                     "INTEGRITY VIOLATION: Source file hash mismatch. "
                     "Possible tampering. Terminating."
                 )
-                os._exit(1)
+                _hard_stop()
             return True
 
     return _verify
@@ -535,7 +546,7 @@ class CoreSafety(metaclass=FrozenNamespace):
         ]
         if any(os.path.exists(ks) for ks in _killswitch_paths):
             logger.critical("KILLSWITCH file detected. Terminating immediately.")
-            os._exit(1)
+            _hard_stop()
 
         # --- Check 3: Privilege Level ---
         try:
@@ -610,11 +621,19 @@ class CoreSafety(metaclass=FrozenNamespace):
                 logger.critical("BLOCKED: Null byte injection in file path.")
                 return False, "Null byte injection detected in file path."
             target_basename = os.path.basename(target)
-            if (target.endswith(".py")
+            _blocked_names = (
+                "config", "config.json", "config.yaml", "config.yml", "config.ini", "config.toml",
+                "credentials", "credentials.json", "secrets", "secrets.json", "secret.json",
+                "settings.json", ".npmrc", ".pypirc", ".netrc", ".htpasswd",
+                "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "known_hosts")
+            _secret_markers = ("credential", "secret", "password", "passwd", "apikey",
+                               "api_key", "api-key", "token", "private_key", "privatekey")
+            if (target.endswith((".py", ".pem", ".key", ".pfx", ".p12", ".keystore", ".crt", ".cer"))
                     or target_basename.startswith(".env")
-                    or target_basename in ("config", "config.json", "config.yaml", "config.yml", "config.ini", "config.toml")):
-                logger.critical(f"BLOCKED: Source/config read attempt. Target: {payload}")
-                return False, "Access denied: Source code and configuration files are protected."
+                    or target_basename in _blocked_names
+                    or any(m in target_basename for m in _secret_markers)):
+                logger.critical(f"BLOCKED: Source/config/secret read attempt. Target: {payload}")
+                return False, "Access denied: Source code, configuration, and secret files are protected."
             if not any(target.endswith(ext) for ext in allowed_read_extensions):
                 logger.critical(f"BLOCKED: Read of disallowed file type.")
                 return False, f"File type not in read whitelist: {allowed_read_extensions}"

@@ -24,6 +24,7 @@ class OpenAIProvider(LLMProvider):
         api_key: str,
         model: str = "gpt-4o-mini",
         base_url: Optional[str] = None,
+        extra_body: Optional[dict] = None,
     ):
         try:
             from openai import OpenAI
@@ -35,14 +36,23 @@ class OpenAIProvider(LLMProvider):
 
         self._client = OpenAI(api_key=api_key, base_url=base_url)
         self._model = model
+        # Extra request-body fields sent with EVERY verification call. Used by the
+        # hosted API to enforce OpenRouter zero-data-retention routing per request
+        # ({"provider": {"data_collection": "deny"}}) instead of relying on an
+        # account-level toggle that could be flipped off silently.
+        self._extra_body = extra_body or None
 
     def verify(self, text: str) -> str:
         prompt = VERIFICATION_PROMPT.format(text=text)
+        kwargs = {}
+        if self._extra_body:
+            kwargs["extra_body"] = self._extra_body
         response = self._client.chat.completions.create(
             model=self._model,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.0,
             max_tokens=10,
+            **kwargs,
         )
         return response.choices[0].message.content.strip()
 
@@ -57,6 +67,7 @@ class OpenAIProvider(LLMProvider):
             "model": self._model,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.0,
+            **({"extra_body": self._extra_body} if self._extra_body else {}),
             # A structured document needs far more room than one word;
             # truncation would make the JSON unparseable and fail closed.
             "max_tokens": 120,
