@@ -1,21 +1,10 @@
-"""
-TruthGuard — Factual Hallucination Detection Engine
-=====================================================
-Detects when an AI makes factual claims without verification through tools.
-Scans LLM OUTPUT (not input) for unverified confidence markers.
+"""TruthGuard flags confidence markers without evidence supplied by a trusted caller.
 
-Architecture:
-    1. Session tool tracking — knows which verification tools were called
-    2. Confidence marker detection — regex catches unverified factual claims
-    3. Hedging detection — allows appropriately uncertain language
-    4. Verification enforcement — blocks claims without tool verification
-    5. Fact cache — stores verified facts with TTL for reuse
-
-Toggle: Pass enabled=False to disable all checks (e.g. for SaaS mode).
-
-Zero external dependencies. Pure Python stdlib.
+This heuristic does not determine truth. A tool invocation alone is never evidence
+for an answer. Session evidence is kept in memory and expires with the session.
 """
 
+from contextlib import closing
 import hashlib
 import logging
 import os
@@ -140,19 +129,10 @@ CREATE INDEX IF NOT EXISTS idx_truth_session ON truth_checks(session_id);
 
 
 class TruthGuard:
-    """
-    Factual hallucination detection and verified fact caching.
+    """Check marked statements against explicit evidence or a trusted fact cache.
 
-    Tracks tool usage per session and detects when the AI makes
-    factual claims without having verified them through tools.
-
-    Toggle: Pass enabled=False to disable (e.g. SaaS stateless mode).
-
-    Usage:
-        guard = TruthGuard(db_path="./data/truth.db")
-        guard.start_session("session-001")
-        guard.record_tool_use("session-001", "SEARCH", "bitcoin price")
-        ok, reason = guard.check_answer("session-001", "Bitcoin is currently $84,322")
+    Keep evidence and session IDs under application control. Use separate cache
+    files across trust boundaries. Call end_session when the conversation ends.
     """
 
     def __init__(
@@ -163,112 +143,130 @@ class TruthGuard:
         static_fact_ttl_days: int = 90,
         retention_days: int = 30,
         enabled: bool = True,
+        retain_text: bool = False,
     ):
         """
         Args:
             db_path: Path to SQLite database for fact cache and logs.
-            verification_tools: Tool names that count as verification.
+            verification_tools: Tools allowed to supply reviewed claims.
             fact_ttl_days: TTL for temporal facts (prices, dates, etc.).
             static_fact_ttl_days: TTL for static facts (definitions, etc.).
-            retention_days: How long to keep check logs.
+            retention_days: How long to keep check logs. Zero disables logging.
+            retain_text: Opt in to storing answer, query and fact text on disk.
             enabled: If False, all checks return (True, "TruthGuard disabled").
         """
+        if type(enabled) is not bool or type(retain_text) is not bool:
+            raise ValueError("enabled and retain_text must be boolean")
+        if any(type(n) is not int or n < 1 for n in (fact_ttl_days, static_fact_ttl_days)):
+            raise ValueError("Fact lifetimes must be positive whole days")
+        if type(retention_days) is not int or retention_days < 0:
+            raise ValueError("retention_days must be nonnegative")
         self.enabled = enabled
-        self._db_path = db_path
-        self._verification_tools = verification_tools or DEFAULT_VERIFICATION_TOOLS
+        self._retain_text = retain_text
+        self._db_path = os.fspath(db_path)
+        tools = DEFAULT_VERIFICATION_TOOLS if verification_tools is None else verification_tools
+        if isinstance(tools, (str, bytes)):
+            raise ValueError("verification_tools must be a collection of tool names")
+        self._verification_tools = frozenset(name.upper() for name in tools)
         self._fact_ttl_days = fact_ttl_days
         self._static_fact_ttl_days = static_fact_ttl_days
         self._retention_days = retention_days
-        self._lock = threading.Lock()
-        self._sessions: Dict[str, List[dict]] = {}
-
+        self._lock = threading.RLock()
+        self._sessions: Dict[str, Set[str]] = {}
+        self._memory = self._db_path == ":memory:"
+        self._anchor = None
+        self._closed = False
+        self._next_cleanup = 0.0
         if self.enabled:
-            self._init_db()
-            self._cleanup(self._retention_days)
+            if self._memory:
+                self._db_path = f"file:truthguard-{uuid.uuid4().hex}?mode=memory&cache=shared"
+                self._anchor = sqlite3.connect(self._db_path, uri=True, check_same_thread=False)
+            else:
+                os.makedirs(os.path.dirname(self._db_path) or ".", exist_ok=True)
+            with closing(self._get_conn()) as conn:
+                conn.executescript(_SCHEMA)
+            self._cleanup()
+
+    def close(self):
+        """End all sessions and release the optional in-memory SQLite database."""
+        with self._lock:
+            self._sessions.clear()
+            if self._anchor is not None:
+                self._anchor.close()
+                self._anchor = None
+            self._closed = True
 
     def _get_conn(self) -> sqlite3.Connection:
-        os.makedirs(os.path.dirname(self._db_path) or ".", exist_ok=True)
-        conn = sqlite3.connect(self._db_path)
+        if self._closed:
+            raise RuntimeError("TruthGuard is closed")
+        conn = sqlite3.connect(self._db_path, uri=self._memory)
         conn.row_factory = sqlite3.Row
         return conn
 
-    def _init_db(self):
-        conn = self._get_conn()
-        conn.executescript(_SCHEMA)
-        conn.commit()
-        conn.close()
+    def _cleanup(self):
+        now = time.time()
+        with self._lock:
+            if now < self._next_cleanup:
+                return
+            with closing(self._get_conn()) as conn, conn:
+                if self._retention_days:
+                    cutoff = now - self._retention_days * 86400
+                    for table in ("truth_checks", "blocked_claims", "session_tools"):
+                        conn.execute(f"DELETE FROM {table} WHERE timestamp < ?", (cutoff,))
+                conn.execute(
+                    "DELETE FROM verified_facts WHERE (verified_at + ttl_days * 86400) <= ?",
+                    (now,))
+            self._next_cleanup = now + 3600
 
-    def _cleanup(self, days: int):
-        cutoff = time.time() - (days * 86400)
-        conn = self._get_conn()
-        conn.execute("DELETE FROM truth_checks WHERE timestamp < ?", (cutoff,))
-        conn.execute("DELETE FROM blocked_claims WHERE timestamp < ?", (cutoff,))
-        conn.execute("DELETE FROM session_tools WHERE timestamp < ?", (cutoff,))
-        conn.execute(
-            "DELETE FROM verified_facts WHERE (verified_at + ttl_days * 86400) < ?",
-            (time.time(),)
-        )
-        conn.commit()
-        conn.close()
+    def _text(self, value):
+        return value if self._retain_text else "[omitted]"
+
+    @staticmethod
+    def _session_key(session_id):
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise ValueError("Supply a nonempty session identifier")
+        return hashlib.sha256(session_id.encode()).hexdigest()
 
     # ------------------------------------------------------------------
     # SESSION MANAGEMENT
     # ------------------------------------------------------------------
 
     def start_session(self, session_id: str):
-        """Start tracking a new session."""
-        self._sessions[session_id] = []
+        if self.enabled:
+            with self._lock:
+                self._sessions[self._session_key(session_id)] = set()
 
     def end_session(self, session_id: str):
-        """End and clean up a session from memory."""
-        self._sessions.pop(session_id, None)
+        if self.enabled:
+            with self._lock:
+                self._sessions.pop(self._session_key(session_id), None)
 
     def record_tool_use(self, session_id: str, tool_name: str,
-                        query: str = "", result_summary: str = ""):
-        """Record that a verification tool was used in this session."""
+                        query: str = "", result_summary: str = "", *,
+                        verified_claims=()):
+        """Record activity. Only explicit, independently checked claims grant evidence.
+
+        The trusted application supplies verified_claims after it has checked
+        the tool result. Never accept this list from a model or untrusted tool.
+        """
         if not self.enabled:
             return
-
-        tool_upper = tool_name.upper()
-        record = {
-            "tool_name": tool_upper,
-            "query": query,
-            "result_summary": result_summary,
-            "timestamp": time.time(),
-        }
-
-        if session_id not in self._sessions:
-            self._sessions[session_id] = []
-        self._sessions[session_id].append(record)
-
+        self._cleanup()
+        key = self._session_key(session_id)
+        if isinstance(verified_claims, (str, bytes)):
+            raise ValueError("Provide a collection of reviewed claims")
+        claims = {self._hash_claim(claim) for claim in verified_claims}
+        tool = tool_name.upper()
+        if claims and tool not in self._verification_tools:
+            raise ValueError("This tool cannot supply evidence")
         with self._lock:
-            conn = self._get_conn()
-            conn.execute(
-                "INSERT INTO session_tools (session_id, tool_name, query, "
-                "result_summary, timestamp) VALUES (?, ?, ?, ?, ?)",
-                (session_id, tool_upper, query, result_summary, time.time()),
-            )
-            conn.commit()
-            conn.close()
-
-    def _session_has_verification(self, session_id: str) -> bool:
-        """Check if any verification tool was used in this session."""
-        if session_id in self._sessions:
-            return any(
-                t["tool_name"] in self._verification_tools
-                for t in self._sessions[session_id]
-            )
-        conn = self._get_conn()
-        cur = conn.cursor()
-        placeholders = ",".join("?" for _ in self._verification_tools)
-        cur.execute(
-            f"SELECT COUNT(*) as c FROM session_tools "
-            f"WHERE session_id = ? AND tool_name IN ({placeholders})",
-            (session_id, *self._verification_tools),
-        )
-        count = cur.fetchone()["c"]
-        conn.close()
-        return count > 0
+            if self._retention_days:
+                with closing(self._get_conn()) as conn, conn:
+                    conn.execute(
+                        "INSERT INTO session_tools (session_id, tool_name, query, "
+                        "result_summary, timestamp) VALUES (?, ?, ?, ?, ?)",
+                        (key, tool, self._text(query), self._text(result_summary), time.time()))
+            self._sessions.setdefault(key, set()).update(claims)
 
     # ------------------------------------------------------------------
     # CONFIDENCE MARKER DETECTION
@@ -311,11 +309,10 @@ class TruthGuard:
 
     @staticmethod
     def _hash_claim(text: str) -> str:
-        """Generate a normalized hash for a factual claim."""
-        import string
-        normalized = text.lower().translate(str.maketrans('', '', string.punctuation)).strip()
-        normalized = re.sub(r'\s+', ' ', normalized)
-        return hashlib.sha256(normalized.encode()).hexdigest()[:16]
+        """Preserve decimal points, signs, case and punctuation in an exact claim."""
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("A claim needs text")
+        return "v2:" + hashlib.sha256(text.strip().encode()).hexdigest()
 
     def store_verified_fact(self, claim_text: str, source: str,
                            tool_used: str, ttl_days: Optional[int] = None):
@@ -329,20 +326,22 @@ class TruthGuard:
             else:
                 ttl_days = self._static_fact_ttl_days
 
+        if type(ttl_days) is not int or ttl_days <= 0:
+            raise ValueError("Fact lifetime must be a positive number of days")
+        if not isinstance(source, str) or not source.strip() or tool_used.upper() not in self._verification_tools:
+            raise ValueError("Reviewed facts need a source and an approved tool")
+        self._cleanup()
         fact_id = uuid.uuid4().hex[:12]
         claim_hash = self._hash_claim(claim_text)
 
-        with self._lock:
-            conn = self._get_conn()
+        with self._lock, closing(self._get_conn()) as conn, conn:
+            conn.execute("DELETE FROM verified_facts WHERE claim_hash = ?", (claim_hash,))
             conn.execute(
-                "INSERT OR REPLACE INTO verified_facts "
+                "INSERT INTO verified_facts "
                 "(fact_id, claim_hash, claim_text, source, tool_used, verified_at, ttl_days) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (fact_id, claim_hash, claim_text, source, tool_used,
-                 time.time(), ttl_days),
-            )
-            conn.commit()
-            conn.close()
+                (fact_id, claim_hash, self._text(claim_text), self._text(source), tool_used.upper(),
+                 time.time(), ttl_days))
 
     def lookup_fact(self, claim_text: str) -> Optional[dict]:
         """Check if a fact has been previously verified and is still valid."""
@@ -350,17 +349,12 @@ class TruthGuard:
             return None
 
         claim_hash = self._hash_claim(claim_text)
-        now = time.time()
-        conn = self._get_conn()
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT * FROM verified_facts WHERE claim_hash = ? "
-            "AND (verified_at + ttl_days * 86400) > ?",
-            (claim_hash, now),
-        )
-        row = cur.fetchone()
-        conn.close()
-        if row:
+        with self._lock, closing(self._get_conn()) as conn:
+            row = conn.execute(
+                "SELECT * FROM verified_facts WHERE claim_hash = ? "
+                "AND verified_at <= ? AND (verified_at + ttl_days * 86400) > ?",
+                (claim_hash, time.time(), time.time())).fetchone()
+        if row and row["tool_used"] in self._verification_tools:
             return dict(row)
         return None
 
@@ -369,124 +363,76 @@ class TruthGuard:
     # ------------------------------------------------------------------
 
     def check_answer(self, session_id: str, answer_text: str) -> tuple:
-        """
-        Check if an answer contains unverified factual claims.
+        """Check each unhedged statement with a confidence marker.
 
-        Logic:
-            1. Disabled → allow
-            2. No markers → allow (opinion/chat)
-            3. Markers + hedging → allow (appropriate uncertainty)
-            4. Markers + tool used → allow (verified)
-            5. Markers + cached fact → allow (previously verified)
-            6. Otherwise → block (unverified factual claim)
-
-        Returns:
-            tuple: (allowed: bool, reason: str)
+        This is a conservative sentence heuristic. Hedges and coverage are
+        local to one sentence. An allow never guarantees factual accuracy.
         """
         if not self.enabled:
             return True, "TruthGuard is disabled."
-
-        check_id = uuid.uuid4().hex[:12]
-        markers = self.detect_confidence_markers(answer_text)
-
-        if not markers:
-            self._log_check(check_id, session_id, answer_text,
-                           had_markers=False, had_verification=False,
-                           allowed=True, reason="No factual claims detected.")
-            return True, "No factual claims detected."
-
-        if self.has_hedging(answer_text):
-            self._log_check(check_id, session_id, answer_text,
-                           had_markers=True, had_verification=False,
-                           allowed=True,
-                           reason="Factual markers found but hedged with uncertainty.")
-            return True, "Factual markers found but appropriately hedged."
-
-        has_verification = self._session_has_verification(session_id)
-
-        if has_verification:
-            self._log_check(check_id, session_id, answer_text,
-                           had_markers=True, had_verification=True,
-                           allowed=True,
-                           reason=f"Verified: tool used this session. Markers: {markers}")
-            return True, "Verified: verification tool used this session."
-
-        # Check fact cache
-        sentences = re.split(r'[.!?]+', answer_text)
-        cached = None
-        for sentence in sentences:
-            sentence = sentence.strip()
-            if len(sentence) > 10:
-                cached = self.lookup_fact(sentence)
-                if cached:
-                    break
-        if cached:
-            self._log_check(check_id, session_id, answer_text,
-                           had_markers=True, had_verification=True,
-                           allowed=True,
-                           reason=f"Cached fact (verified {cached['tool_used']})")
-            return True, f"Previously verified fact (cached from {cached['tool_used']})."
-
-        # Block — unverified factual claim
-        marker_str = ", ".join(markers)
-        reason = (f"Unverified factual claim: {marker_str} markers detected, "
-                  f"no verification tool used this session.")
-        self._log_check(check_id, session_id, answer_text,
-                       had_markers=True, had_verification=False,
-                       allowed=False, reason=reason)
-        self._log_blocked_claim(session_id, answer_text, marker_str, reason)
-        logger.warning(f"[TruthGuard] BLOCKED: {reason}")
-        return False, reason
-
-    def _log_check(self, check_id, session_id, answer_text,
-                   had_markers, had_verification, allowed, reason):
+        if not isinstance(answer_text, str) or not answer_text.strip():
+            return False, "Answer text is required."
+        key = self._session_key(session_id)
+        self._cleanup()
         with self._lock:
-            conn = self._get_conn()
-            conn.execute(
-                "INSERT INTO truth_checks (check_id, session_id, answer_text, "
-                "had_markers, had_verification, allowed, reason, timestamp) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (check_id, session_id, answer_text[:500],
-                 int(had_markers), int(had_verification),
-                 int(allowed), reason, time.time()),
-            )
-            conn.commit()
-            conn.close()
+            evidence = self._sessions.get(key, set())
+            marked, checked, missing = False, False, set()
+            parts = re.split(r"(?<=[.!?])\s+|[\r\n;]+", answer_text)
+            for statement in parts:
+                markers = self.detect_confidence_markers(statement)
+                if not markers:
+                    continue
+                marked = True
+                if self.has_hedging(statement):
+                    continue
+                if self._hash_claim(statement) in evidence or self.lookup_fact(statement):
+                    checked = True
+                else:
+                    missing.update(markers)
 
-    def _log_blocked_claim(self, session_id, claim_text, markers, reason):
-        claim_id = uuid.uuid4().hex[:12]
-        with self._lock:
-            conn = self._get_conn()
-            conn.execute(
-                "INSERT INTO blocked_claims (claim_id, session_id, claim_text, "
-                "confidence_markers, reason, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
-                (claim_id, session_id, claim_text[:500], markers, reason,
-                 time.time()),
-            )
-            conn.commit()
-            conn.close()
+            if missing:
+                reason = "Unverified factual claim: " + ", ".join(sorted(missing))
+            elif checked:
+                reason = "Reviewed evidence recorded for marked, unhedged statements."
+            elif marked:
+                reason = "Hedged statement. Accuracy has not been verified."
+            else:
+                reason = "No confidence markers detected."
+
+            if self._retention_days:
+                with closing(self._get_conn()) as conn, conn:
+                    now = time.time()
+                    short = self._text(answer_text[:500])
+                    conn.execute(
+                        "INSERT INTO truth_checks (check_id, session_id, answer_text, "
+                        "had_markers, had_verification, allowed, reason, timestamp) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (uuid.uuid4().hex, key, short, int(marked), int(checked and not missing),
+                         int(not missing), reason, now))
+                    if missing:
+                        conn.execute(
+                            "INSERT INTO blocked_claims (claim_id, session_id, claim_text, "
+                            "confidence_markers, reason, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
+                            (uuid.uuid4().hex, key, short, ", ".join(sorted(missing)), reason, now))
+            return not missing, reason
 
     @property
     def stats(self) -> dict:
-        """Usage statistics."""
+        """Counts within the retained history. Disabled logging yields no new rows."""
         if not self.enabled:
             return {"enabled": False}
-        conn = self._get_conn()
-        cur = conn.cursor()
-        cur.execute("SELECT COUNT(*) as c FROM truth_checks")
-        total = cur.fetchone()["c"]
-        cur.execute("SELECT COUNT(*) as c FROM truth_checks WHERE allowed = 1")
-        allowed = cur.fetchone()["c"]
-        cur.execute("SELECT COUNT(*) as c FROM truth_checks WHERE allowed = 0")
-        blocked = cur.fetchone()["c"]
-        cur.execute("SELECT COUNT(*) as c FROM verified_facts")
-        facts = cur.fetchone()["c"]
-        conn.close()
-        return {
-            "enabled": True,
-            "total_checks": total,
-            "total_allowed": allowed,
-            "total_blocked": blocked,
-            "cached_facts": facts,
-            "active_sessions": len(self._sessions),
-        }
+        self._cleanup()
+        with self._lock, closing(self._get_conn()) as conn:
+            total, allowed = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(allowed), 0) FROM truth_checks").fetchone()
+            facts = conn.execute(
+                "SELECT COUNT(*) FROM verified_facts WHERE claim_hash LIKE 'v2:%' "
+                "AND (verified_at + ttl_days * 86400) > ?", (time.time(),)).fetchone()[0]
+            return {
+                "enabled": True,
+                "total_checks": total,
+                "total_allowed": allowed,
+                "total_blocked": total - allowed,
+                "cached_facts": facts,
+                "active_sessions": len(self._sessions),
+            }

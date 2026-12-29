@@ -216,33 +216,45 @@ result = mmf.validate_bytes(exe_bytes, filename="photo.jpg")
 
 ### 7. TruthGuard
 
-Detects factual hallucinations in LLM output by checking for unverified confidence markers. Session-based - tracks tool usage and verifies that claims about data were backed by actual tool calls.
+TruthGuard flags some unhedged statements with confidence markers, such as a named source, a percentage or a price. It cannot determine whether a statement is true. Ordinary tool activity, a similar number or one reviewed sentence cannot establish evidence for the rest of an answer.
 
 ```python
 from sovereign_shield import TruthGuard
 
-# Enabled mode (for stateful applications)
-tg = TruthGuard(enabled=True, db_path="truth.db")
-tg.start_session("session-1")
-tg.record_tool_use("session-1", "SEARCH", "bitcoin price")
+guard = TruthGuard(db_path=":memory:")
+claim = "The ticket is currently $1.50."
+guard.start_session("trip")
+guard.record_tool_use("trip", "SEARCH", "fare schedule")
+assert not guard.check_answer("trip", claim)[0]
 
-ok, reason = tg.check_answer("session-1", "Bitcoin is $84,322")
-# (True, "Verified: tool use recorded for session") - tool was used
-
-ok, reason = tg.check_answer("session-1", "Gold is $2,100 per ounce")
-# (False, "Unverified factual claim detected") - no tool use for this
-
-# Disabled mode (for stateless SaaS / APIs)
-tg = TruthGuard(enabled=False)
-ok, reason = tg.check_answer("any", "anything")
-# (True, "TruthGuard is disabled") - zero overhead
+# Only after the trusted application independently checks the returned fare.
+guard.record_tool_use("trip", "SEARCH", verified_claims=[claim])
+assert guard.check_answer("trip", claim)[0]
+assert not guard.check_answer("trip", claim + " Parking is currently $18.")[0]
+guard.end_session("trip")
+guard.close()
 ```
 
-**Detection logic:**
-- Scans for confidence markers: currency symbols, percentages, specific numbers, "according to", "data shows", etc.
-- Allows hedged claims: "I think", "probably", "approximately"
-- Verifies against recorded tool usage per session
-- Toggleable: `enabled=False` makes all checks no-op
+- **Evidence** must come from the trusted application, after review. Keep session IDs, verified claims and the fact cache outside model control. Supply each reviewed sentence separately, including punctuation. End each session explicitly.
+- **Limitations** include English-language marker coverage, sentence boundaries and hedging. An unmarked or hedged statement may pass without evidence. This heuristic does not replace checking a source.
+- **Storage** defaults to a local SQLite database. Raw text in new check, tool and cache rows requires `retain_text=True`. Session IDs are hashed. Tool names, markers, timestamps and fact digests can still be sensitive. Use `retention_days=0` to skip new check and tool logs. This does not erase older records. Cached facts expire separately. Use separate files for different tenants.
+- **Compatibility** changed on this branch. `record_tool_use` without `verified_claims` records activity only. Older cache keys discarded punctuation and can no longer authorize an answer. Review those facts before registering them again. Passing `verification_tools=set()` trusts no tools. Passing `enabled=False` disables the check.
+
+### 8. Firewall
+
+Call the firewall explicitly before handling the request. Pass an identity from your authentication layer. The firewall does not authenticate callers.
+
+```python
+from sovereign_shield import Firewall
+
+gate = Firewall(allowed_users={"reader"}, rate_limit=1, window=60)
+assert gate.gate("reader")[0]
+assert not gate.gate("reader")[0]
+assert not gate.gate("visitor")[0]
+assert not Firewall(allowed_users=[]).gate("reader")[0]
+```
+
+The default `allowed_users=None` disables the allowlist. An explicit empty collection denies everyone. Omit `ledger_path` for one process-local instance or pass a dedicated SQLite path for a shared sliding window on one host. Use a single policy per file and a reliable system clock. Startup errors must be resolved. Runtime storage errors refuse the request. The ledger contains timestamps and pseudonymous identity digests. It is not a distributed limiter.
 
 ## LLM Veto (Tier 2)
 
