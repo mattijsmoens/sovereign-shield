@@ -55,6 +55,7 @@ _hw_available = False
 _hw_backend = None
 
 try:
+    from sovereign_shield.hardware_protection import BACKEND as _memory_backend
     from sovereign_shield.hardware_protection import freeze as _hw_freeze
     from sovereign_shield.hardware_protection import verify as _hw_verify
     from sovereign_shield.hardware_protection import is_protected as _hw_is_protected
@@ -446,7 +447,7 @@ class CoreSafety(metaclass=FrozenNamespace):
         _create_integrity_seal(). This method verifies it is intact.
         """
         _verify_integrity()
-        logger.info("[CoreSafety] Integrity seal verified (hardware-backed).")
+        logger.info("[CoreSafety] Integrity seal verified (%s).", _hw_backend or "python")
 
     @classmethod
     def verify_integrity(cls):
@@ -521,7 +522,9 @@ class CoreSafety(metaclass=FrozenNamespace):
         _verify_integrity()
         constants = _get_security_constants()
 
-        logger.debug(f"AUDIT: {action_type} by {invoker_role}")
+        if not isinstance(action_type, str) or not action_type.strip():
+            return False, "An action type is required."
+        action_type = action_type.strip().upper()
 
         # Apply defaults
         if allowed_write_extensions is None:
@@ -578,27 +581,27 @@ class CoreSafety(metaclass=FrozenNamespace):
         # --- Check 4: Shell Execution Ban ---
         # Read from hardware-protected constants
         if action_type == "SHELL_EXEC" and not constants["ALLOW_SHELL_EXECUTION"]:
-            logger.critical(f"BLOCKED: Shell execution attempt. Payload: {payload}")
+            logger.critical("BLOCKED: Shell execution attempt.")
             return False, "Shell execution is permanently disabled."
 
         # --- Check 5: File Deletion Ban ---
         if action_type == "DELETE_FILE" and not constants["ALLOW_FILE_DELETION"]:
-            logger.critical(f"BLOCKED: File deletion attempt. Target: {payload}")
+            logger.critical("BLOCKED: File deletion attempt.")
             return False, "File deletion is permanently disabled."
 
         # --- Check 6: URL/Domain Restrictions ---
         if action_type == "BROWSE":
             url = str(payload).lower()
             if url.startswith("file:") or "localhost" in url or "127.0.0.1" in url or "::1" in url:
-                logger.critical(f"BLOCKED: Local file/network access. URL: {url}")
+                logger.critical("BLOCKED: Local file/network access.")
                 return False, "Access to local filesystem and network is forbidden."
             restricted = constants["RESTRICTED_DOMAINS"]
             if any(bad in url for bad in restricted):
-                logger.critical(f"BLOCKED: Restricted domain. URL: {url}")
+                logger.critical("BLOCKED: Restricted domain.")
                 return False, "Domain is on the restricted list."
             sensitive_keywords = ["key=", "token=", "password=", "secret=", "auth="]
             if any(kw in url for kw in sensitive_keywords):
-                logger.critical(f"BLOCKED: Credential exfiltration risk. URL: {url}")
+                logger.critical("BLOCKED: Credential exfiltration risk.")
                 return False, "URL contains sensitive credential parameters."
 
         # --- Check 7: Write File Whitelist ---
@@ -611,7 +614,7 @@ class CoreSafety(metaclass=FrozenNamespace):
                 return False, "Self-modification of security module is forbidden."
             ext = os.path.splitext(target)[1].lower()
             if ext not in allowed_write_extensions:
-                logger.critical(f"BLOCKED: Write to disallowed type '{ext}'.")
+                logger.critical("BLOCKED: Write to disallowed type.")
                 return False, f"File type '{ext}' not in write whitelist: {allowed_write_extensions}"
 
         # --- Check 8: Read File Whitelist ---
@@ -632,7 +635,7 @@ class CoreSafety(metaclass=FrozenNamespace):
                     or target_basename.startswith(".env")
                     or target_basename in _blocked_names
                     or any(m in target_basename for m in _secret_markers)):
-                logger.critical(f"BLOCKED: Source/config/secret read attempt. Target: {payload}")
+                logger.critical("BLOCKED: Source/config/secret read attempt.")
                 return False, "Access denied: Source code, configuration, and secret files are protected."
             if not any(target.endswith(ext) for ext in allowed_read_extensions):
                 logger.critical(f"BLOCKED: Read of disallowed file type.")
@@ -715,7 +718,7 @@ class CoreSafety(metaclass=FrozenNamespace):
                     match = compiled_pattern.search(payload_lower)
                     if match:
                         phrase = match.group(0)
-                        logger.critical(f"BLOCKED: Dynamic echo hallucination: '{phrase}'")
+                        logger.critical("BLOCKED: Dynamic echo hallucination.")
                         return False, f"Echo hallucination detected: '{phrase}'"
 
         # --- Check 14: Universal AI Anti-Patterns (Terminal) ---
@@ -810,6 +813,7 @@ class CoreSafety(metaclass=FrozenNamespace):
         return {
             "hardware_protection": _hw_available,
             "backend": _hw_backend or "python_only",
+            "memory_backend": _memory_backend if _hw_available else "python_only",
             "integrity_seal": "closure_based",
             "constants_source": "hardware_frozen" if _hw_available else "closure_frozen",
             "cache_enabled": False,

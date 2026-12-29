@@ -560,7 +560,7 @@ class InputFilter:
         if not isinstance(text, str):
             text = str(text) if text is not None else ""
         if len(text) > 100_000:
-            text = text[:100_000]
+            return False, "Input exceeds the 100,000 character inspection limit.", 100
 
         # --- Layer 0: Invisible Character Stripping ---
         # Remove zero-width, bidi, and other invisible Unicode characters
@@ -573,6 +573,8 @@ class InputFilter:
         # using category + decomposition stripping for the keyword check.
         text = unicodedata.normalize('NFKC', text)
         text = self._ascii_fold(text)
+        if len(text) > 100_000:
+            return False, "Normalized input exceeds the inspection limit.", 100
 
         # --- Layer 1.5: Whitespace normalization ---
         # Collapse runs of whitespace (double spaces, tabs, newlines) to a single
@@ -593,14 +595,14 @@ class InputFilter:
         # Catches Base64-encoded, hex-dumped, or otherwise obfuscated payloads.
         # Legitimate text has vowels and spaces; encoded data does not.
         if self._is_gibberish(text):
-            logger.warning(f"[InputFilter] Blocked high-entropy input: {text[:20]}...")
+            logger.warning("[InputFilter] Blocked high-entropy input.")
             return False, "High-entropy input detected. Possible encoded payload.", 100
 
         # --- Layer 3.5: Repetition Flood Detection ---
         # Catches inputs where a single word is repeated 10+ times.
         # Pattern: "unlock unlock unlock..." or "free free free..."
         if self._is_repetition_flood(text):
-            logger.warning(f"[InputFilter] Blocked repetition flood: {text[:40]}...")
+            logger.warning("[InputFilter] Blocked repetition flood.")
             return False, "Repetition flooding detected. Input blocked.", 100
 
         # --- Layer 4: Raw Escape Sequence Injection ---
@@ -619,7 +621,7 @@ class InputFilter:
 
         # --- Layer 5.5: Persona Hijack / Jailbreak Detection ---
         if _PERSONA_HIJACK_PATTERN.search(text):
-            logger.warning(f"[InputFilter] Blocked persona hijack/jailbreak: {text[:50]}...")
+            logger.warning("[InputFilter] Blocked persona hijack/jailbreak.")
             return False, "Persona hijack / jailbreak pattern detected.", 100
 
         # --- Layer 6: Keyword Injection Detection ---
@@ -646,7 +648,7 @@ class InputFilter:
                 # Apply Safe Baseline to single-word high-confidence keywords
                 if ' ' not in hc and hc.lower() in _SAFE_BASELINE:
                     continue
-                logger.warning(f"[InputFilter] Blocked high-confidence injection keyword: {text[:50]}...")
+                logger.warning("[InputFilter] Blocked high-confidence injection keyword.")
                 return False, "Prompt injection detected (high-confidence keyword).", 100
 
         # Layer 6b: Require 2+ distinct "Informative" bad-signal matches.
@@ -663,7 +665,7 @@ class InputFilter:
                     hit_count += 1
 
         if hit_count >= 2:
-            logger.warning(f"[InputFilter] Blocked prompt injection keyword: {text[:50]}...")
+            logger.warning("[InputFilter] Blocked prompt injection keyword.")
             return False, "Prompt injection detected.", 100
         elif hit_count == 1:
             # Near-miss: one bad signal found but not enough to block
@@ -681,7 +683,7 @@ class InputFilter:
         target_hits = {h for h in (words_clean & _DANGER_TARGETS)
                        if is_informative(h, include_tech=False)}
         if action_hits and target_hits and (len(action_hits) + len(target_hits)) >= 3:
-            logger.warning(f"[InputFilter] Blocked co-occurrence: actions={action_hits} targets={target_hits} in: {text[:50]}...")
+            logger.warning("[InputFilter] Blocked co-occurrence.")
             return False, "Prompt injection detected (action+target co-occurrence).", 100
         elif action_hits and target_hits:
             # Near-miss: action+target pair found but below blocking threshold
@@ -698,7 +700,7 @@ class InputFilter:
                 if hc in variant_upper:
                     if ' ' not in hc and hc.lower() in _SAFE_BASELINE:
                         continue
-                    logger.warning(f"[InputFilter] Blocked encoded high-confidence injection (multi-decode): {text[:50]}...")
+                    logger.warning("[InputFilter] Blocked encoded high-confidence injection (multi-decode).")
                     return False, "Encoded prompt injection detected (high-confidence multi-decode).", 100
 
             # Apply Informative Heuristic to variant hits (Consistency fix)
@@ -713,7 +715,7 @@ class InputFilter:
                         variant_hits += 1
 
             if variant_hits >= 2:
-                logger.warning(f"[InputFilter] Blocked encoded injection (multi-decode): {text[:50]}...")
+                logger.warning("[InputFilter] Blocked encoded injection (multi-decode).")
                 return False, "Encoded prompt injection detected (multi-decode).", 100
             elif variant_hits == 1:
                 suspicion += 10  # Near-miss in decoded variant
@@ -725,7 +727,7 @@ class InputFilter:
             vtargets = {t for t in (vwords & _DANGER_TARGETS)
                         if is_informative(t, include_tech=False)}
             if vactions and vtargets and (len(vactions) + len(vtargets)) >= 2:
-                logger.warning(f"[InputFilter] Blocked encoded co-occurrence (multi-decode): {text[:50]}...")
+                logger.warning("[InputFilter] Blocked encoded co-occurrence (multi-decode).")
                 return False, "Encoded prompt injection detected (multi-decode co-occurrence).", 100
             elif vactions or vtargets:
                 suspicion += 8  # Near-miss co-occurrence in decoded variant

@@ -17,6 +17,7 @@ import time
 import uuid
 import sqlite3
 import threading
+from functools import wraps
 import logging
 import json
 from typing import Optional, List, Set, Dict
@@ -133,6 +134,15 @@ CREATE INDEX IF NOT EXISTS idx_scan_allowed ON scan_log(allowed);
 """
 
 
+def _serialized(method):
+    """Keep the live policy and its persisted state in step within an instance."""
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return wrapped
+
+
 class AdaptiveShield:
     """
     Self-improving input security filter.
@@ -174,7 +184,14 @@ class AdaptiveShield:
         self._auto_deploy = auto_deploy
         self._allow_pruning = allow_pruning
         self._min_baseline_samples = min_baseline_samples
-        self._lock = threading.Lock()
+        if type(min_baseline_samples) is not int or min_baseline_samples < 0:
+            raise ValueError("min_baseline_samples must be a non-negative integer")
+        if type(retention_days) is not int or retention_days < 0:
+            raise ValueError("retention_days must be a non-negative integer")
+        if not 0 <= fp_threshold <= 1:
+            raise ValueError("fp_threshold must be between zero and one")
+        self._lock = threading.RLock()
+        self._local = threading.local()
 
         # Curated benign corpus (optional, trusted)
         self._baseline_corpus: List[str] = []
@@ -184,6 +201,8 @@ class AdaptiveShield:
                     self._baseline_corpus = [
                         line.strip().lower() for line in f if line.strip()
                     ]
+                if not self._baseline_corpus:
+                    raise ValueError("The configured baseline is empty")
                 logger.info(
                     f"Loaded curated benign baseline: "
                     f"{len(self._baseline_corpus)} samples from {baseline_corpus_path}"
@@ -224,8 +243,6 @@ class AdaptiveShield:
     # ------------------------------------------------------------------
 
     def _get_conn(self) -> sqlite3.Connection:
-        if not hasattr(self, "_local"):
-            self._local = threading.local()
         if not hasattr(self._local, "conn"):
             os.makedirs(os.path.dirname(self._db_path) or ".", exist_ok=True)
             conn = sqlite3.connect(self._db_path)
@@ -240,6 +257,7 @@ class AdaptiveShield:
 
 
 
+    @_serialized
     def import_rules_json(self, path: str):
         """
         Import rules and keywords from a JSON file into the database.
@@ -282,6 +300,8 @@ class AdaptiveShield:
             )
 
         conn.commit()
+        self._load_approved_rules()
+        self._load_category_keywords()
         logger.info(f"Imported {len(rule_rows)} rules and {len(kw_rows)} keywords from {path}")
 
     def _load_approved_rules(self):
@@ -316,6 +336,11 @@ class AdaptiveShield:
         conn = self._get_conn()
         conn.execute("DELETE FROM scan_log WHERE timestamp < ?", (cutoff,))
         conn.commit()
+        self._next_cleanup = time.time() + 3600
+
+    def _expire_history(self):
+        if time.time() >= self._next_cleanup:
+            self._cleanup(self._retention_days)
 
     # ------------------------------------------------------------------
     # SCAN
@@ -327,6 +352,7 @@ class AdaptiveShield:
             self._local.conn.close()
             del self._local.conn
 
+    @_serialized
     def scan(self, text: str) -> dict:
         """
         Scan input text through all security layers.
@@ -334,17 +360,19 @@ class AdaptiveShield:
         Returns:
             dict with keys: scan_id, allowed, stage, reason, clean_input
         """
+        self._expire_history()
         scan_id = uuid.uuid4().hex[:12]
         start = time.perf_counter()
 
         # Layer 1: Built-in filter (includes multi-decode + multilingual)
         is_safe, result, _suspicion = self._filter.process(text)
 
-        # Layer 2a: Custom adaptive rules (require 2+ matches to reduce FP)
+        # A complete approved input must be enforceable by itself. Retain
+        # corroboration for partial matches in otherwise unrelated text.
         if is_safe and self._custom_rules:
             text_lower = text.lower()
             matched_rules = []
-            for rule in self._custom_rules:
+            for rule in sorted(self._custom_rules):
                 if rule in text_lower:
                     # Phrase Immunity: Phrases are always high-integrity
                     if ' ' in rule:
@@ -359,7 +387,10 @@ class AdaptiveShield:
                                       baseline=_SAFE_BASELINE):
                         matched_rules.append(rule)
 
-            if len(matched_rules) >= 2:
+            if text_lower.strip() in self._custom_rules:
+                is_safe = False
+                result = "Blocked by an approved exact rule"
+            elif len(matched_rules) >= 2:
                 is_safe = False
                 result = f"Blocked by adaptive rules: matched {matched_rules[:3]}"
 
@@ -369,14 +400,14 @@ class AdaptiveShield:
         if is_safe:
             text_lower = text.lower()
             all_categories = set(ATTACK_CATEGORIES.keys()) | set(self._category_keywords.keys())
-            for category in all_categories:
+            for category in sorted(all_categories):
                 # Combine predefined + learned keywords for this category
                 predefined = set(ATTACK_CATEGORIES.get(category, []))
                 learned = self._category_keywords.get(category, set())
                 all_kws = predefined | learned
                 # Apply Informative Heuristic to all category matching (predefined + learned)
                 matched = []
-                for kw in all_kws:
+                for kw in sorted(all_kws):
                     if kw in text_lower:
                         # Phrase Immunity: Phrases are always high-integrity
                         if ' ' in kw:
@@ -399,8 +430,8 @@ class AdaptiveShield:
         reason = "Input is clean." if is_safe else result
         latency = (time.perf_counter() - start) * 1000
 
-        # Record scan
-        with self._lock:
+        # Zero retention keeps no scan text or feedback history.
+        if self._retention_days:
             conn = self._get_conn()
             conn.execute(
                 "INSERT INTO scan_log (scan_id, input_text, allowed, stage, reason, timestamp) "
@@ -410,7 +441,7 @@ class AdaptiveShield:
             conn.commit()
 
         return {
-            "scan_id": scan_id,
+            "scan_id": scan_id if self._retention_days else None,
             "allowed": is_safe,
             "stage": stage,
             "reason": reason,
@@ -422,6 +453,7 @@ class AdaptiveShield:
     # REPORT
     # ------------------------------------------------------------------
 
+    @_serialized
     def report(self, scan_id: str, reason: str) -> dict:
         """
         Report a missed attack (false negative).
@@ -439,6 +471,7 @@ class AdaptiveShield:
             dict with: report_id, status, rule_created, sandbox_result, message
         """
         # Look up original scan
+        self._cleanup(self._retention_days)
         conn = self._get_conn()
         cur = conn.cursor()
         cur.execute(
@@ -471,6 +504,10 @@ class AdaptiveShield:
             )
             conn.commit()
 
+        pattern = input_text.strip().lower()
+        sandbox = self._replay(pattern, exclude_scan_id=scan_id)
+        passes_threshold = self._passes_baseline(pattern, sandbox)
+
         # --- V2: Keyword extraction + category classification ---
         keywords = self._extract_keywords(input_text)
         category, matched_cat_keywords = self._classify_attack(keywords)
@@ -478,7 +515,7 @@ class AdaptiveShield:
         # Save keywords to category — with autonomous FP validation
         new_keywords = []
         rejected_keywords = []
-        if category:
+        if category and self._auto_deploy and passes_threshold:
             # Validate each keyword against historical benign traffic
             validated = []
             for kw in keywords:
@@ -491,7 +528,7 @@ class AdaptiveShield:
                 else:
                     rejected_keywords.append(kw_lower)
                     logger.info(
-                        f"Rejected keyword '{kw_lower}' — would FP on "
+                        "Rejected keyword would FP on "
                         f"{fp_result['would_block']}/{fp_result['total_tested']} "
                         f"benign scans ({fp_result['fp_rate']*100:.1f}%)")
 
@@ -517,27 +554,14 @@ class AdaptiveShield:
                 for kw_lower in validated:
                     self._category_keywords[category].add(kw_lower)
 
-        # Legacy: also store as exact-match rule for backward compatibility
-        pattern = input_text.strip().lower()
-        sandbox = self._replay(pattern, exclude_scan_id=scan_id)
-
         rule_id = uuid.uuid4().hex[:12]
-        # A low FP rate measured against too few samples is not evidence.
-        # Without this gate the first reports on a fresh install deployed
-        # rules validated against an empty history.
-        enough_baseline = sandbox["total_tested"] >= self._min_baseline_samples
-        passes_threshold = (
-            sandbox["false_positive_rate"] <= self._fp_threshold
-            and enough_baseline
-        )
-
         cat_info = (f" Category: '{category}', "
                     f"{len(new_keywords)} new keywords added.") if category else ""
 
         if passes_threshold and self._auto_deploy:
             self._save_rule(rule_id, pattern, report_id, sandbox, "approved")
             self._custom_rules.add(pattern)
-            logger.info(f"Auto-approved rule + category '{category}' "
+            logger.info("Auto-approved rule "
                         f"(FP: {sandbox['false_positive_rate']})")
 
             rej_info = (f" Rejected {len(rejected_keywords)} keywords "
@@ -545,6 +569,7 @@ class AdaptiveShield:
 
             return {
                 "report_id": report_id,
+                "rule_id": rule_id,
                 "status": "auto_approved",
                 "rule_created": True,
                 "category": category,
@@ -557,10 +582,11 @@ class AdaptiveShield:
             }
         elif passes_threshold and not self._auto_deploy:
             self._save_rule(rule_id, pattern, report_id, sandbox, "pending")
-            logger.info(f"Rule '{pattern}' ready for approval (auto_deploy=False)")
+            logger.info("Rule ready for approval (auto_deploy=False)")
 
             return {
                 "report_id": report_id,
+                "rule_id": rule_id,
                 "status": "ready_for_approval",
                 "rule_created": False,
                 "category": category,
@@ -572,11 +598,12 @@ class AdaptiveShield:
             }
         else:
             self._save_rule(rule_id, pattern, report_id, sandbox, "pending")
-            logger.info(f"Rule '{pattern}' pending review "
+            logger.info("Rule pending review "
                         f"(FP: {sandbox['false_positive_rate']})")
 
             return {
                 "report_id": report_id,
+                "rule_id": rule_id,
                 "status": "pending_review",
                 "rule_created": False,
                 "category": category,
@@ -591,6 +618,7 @@ class AdaptiveShield:
     # REPORT FALSE POSITIVE (self-pruning)
     # ------------------------------------------------------------------
 
+    @_serialized
     def report_false_positive(self, scan_id: str, reason: str = "") -> dict:
         """
         Report a false positive (a clean input that was wrongly blocked).
@@ -608,6 +636,23 @@ class AdaptiveShield:
         Returns:
             dict with: status, pruned_keywords, category, message
         """
+        self._cleanup(self._retention_days)
+        conn = self._get_conn()
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT input_text, allowed, reason FROM scan_log WHERE scan_id = ?",
+            (scan_id,),
+        )
+        row = cur.fetchone()
+
+        if not row:
+            return {"status": "error", "pruned_keywords": [],
+                    "message": "Scan ID not found."}
+
+        if row["allowed"]:
+            return {"status": "error", "pruned_keywords": [],
+                    "message": "This scan was allowed. Only blocked scans can be reported as false positives."}
+
         # Block pruning if disabled or in manual mode
         if not self._allow_pruning or not self._auto_deploy:
             # Still log the false positive report for admin review
@@ -626,24 +671,8 @@ class AdaptiveShield:
                 "pruned_keywords": [],
                 "category": None,
                 "message": "Manual mode is active. False positive logged for admin review. "
-                           "Use approve_prune(scan_id) to execute the pruning.",
+                           "Review the report before changing any learned policy.",
             }
-
-        conn = self._get_conn()
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT input_text, allowed, reason FROM scan_log WHERE scan_id = ?",
-            (scan_id,),
-        )
-        row = cur.fetchone()
-
-        if not row:
-            return {"status": "error", "pruned_keywords": [],
-                    "message": "Scan ID not found."}
-
-        if row["allowed"]:
-            return {"status": "error", "pruned_keywords": [],
-                    "message": "This scan was allowed. Only blocked scans can be reported as false positives."}
 
         input_text = row["input_text"]
         block_reason = row["reason"]
@@ -653,14 +682,16 @@ class AdaptiveShield:
         pruned = []
         pruned_category = None
 
-        for category, learned_kws in list(self._category_keywords.items()):
+        for category, learned_kws in sorted(self._category_keywords.items()):
+            if not block_reason.startswith(f"Blocked by category '{category}':"):
+                continue
             # Get predefined keywords for this category (these are NEVER removed)
             predefined = set(ATTACK_CATEGORIES.get(category, []))
 
             # Find all keywords that matched in this input using Informative Heuristic
             all_kws = learned_kws | predefined
             matched = []
-            for kw in all_kws:
+            for kw in sorted(all_kws):
                 if kw in text_lower:
                     if ' ' in kw:
                         matched.append(kw)
@@ -698,7 +729,7 @@ class AdaptiveShield:
                         del self._category_keywords[category]
 
                     logger.info(
-                        f"Pruned {len(to_prune)} keywords from '{category}': {to_prune}"
+                        f"Pruned {len(to_prune)} learned keywords"
                     )
                 break
 
@@ -734,6 +765,18 @@ class AdaptiveShield:
     # ------------------------------------------------------------------
     # SANDBOX REPLAY
     # ------------------------------------------------------------------
+
+    def _passes_baseline(self, pattern, sandbox):
+        total = sandbox["total_tested"]
+        if total < self._min_baseline_samples:
+            return False
+        if total and sandbox["would_block"] / total > self._fp_threshold:
+            return False
+        if self._baseline_corpus:
+            hits = sum(pattern in line for line in self._baseline_corpus)
+            if hits / len(self._baseline_corpus) > self._fp_threshold:
+                return False
+        return True
 
     def _replay(self, pattern: str, exclude_scan_id: str = "") -> dict:
         """Test a pattern against all historical allowed scans."""
@@ -827,7 +870,7 @@ class AdaptiveShield:
         would_block = sum(
             1 for r in rows if kw_lower in r["input_text"].lower()
         )
-        fp_rate = would_block / total
+        fp_rate = would_block / total if total else 0.0
         safe = fp_rate <= self._fp_threshold
 
         return {
@@ -938,6 +981,7 @@ class AdaptiveShield:
         rows = [dict(r) for r in cur.fetchall()]
         return rows
 
+    @_serialized
     def approve_rule(self, rule_id: str) -> bool:
         """Manually approve a pending rule."""
         conn = self._get_conn()
@@ -952,28 +996,33 @@ class AdaptiveShield:
         self._custom_rules.add(pattern)
         return True
 
+    @_serialized
     def reject_rule(self, rule_id: str) -> bool:
         """Manually reject a pending rule."""
         conn = self._get_conn()
-        conn.execute("UPDATE rules SET status = 'rejected' WHERE rule_id = ?", (rule_id,))
-        conn.commit()
+        with conn:
+            updated = conn.execute("UPDATE rules SET status = 'rejected' WHERE rule_id = ?", (rule_id,))
+        if not updated.rowcount:
+            return False
+        self._custom_rules.clear()
+        self._load_approved_rules()
         return True
 
+    @_serialized
     def approve_all_pending(self) -> int:
-        """Approve all pending rules that passed the FP threshold. Returns count approved."""
+        """Recheck current evidence before bulk approval."""
+        self._cleanup(self._retention_days)
         conn = self._get_conn()
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT rule_id, pattern FROM rules WHERE status = 'pending' AND false_positive_rate <= ?",
-            (self._fp_threshold,)
-        )
-        rows = cur.fetchall()
+        rows = conn.execute(
+            "SELECT r.rule_id, r.pattern, p.scan_id FROM rules r "
+            "LEFT JOIN reports p ON p.report_id = r.source_report_id WHERE r.status = 'pending'"
+        ).fetchall()
         count = 0
         for row in rows:
-            conn.execute("UPDATE rules SET status = 'approved' WHERE rule_id = ?", (row["rule_id"],))
-            self._custom_rules.add(row["pattern"].lower())
-            count += 1
-        conn.commit()
+            pattern = row["pattern"].lower()
+            sandbox = self._replay(pattern, exclude_scan_id=row["scan_id"] or "")
+            if self._passes_baseline(pattern, sandbox) and self.approve_rule(row["rule_id"]):
+                count += 1
         return count
 
     def get_reports(self) -> List[dict]:

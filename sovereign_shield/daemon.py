@@ -10,9 +10,7 @@ import json
 import logging
 import os
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from typing import Dict, Any
 
-from sovereign_shield.input_filter import InputFilter
 from sovereign_shield.core_safety import CoreSafety
 from sovereign_shield.veto import VetoShield
 from sovereign_shield.providers.openai_provider import OpenAIProvider
@@ -20,108 +18,132 @@ from sovereign_shield.providers.gemini import GeminiProvider
 from sovereign_shield.providers.ollama import OllamaProvider
 
 logger = logging.getLogger("ss_daemon")
-logging.basicConfig(level=logging.INFO)
+MAX_BODY_BYTES = 1_000_000
 
-# 1. Initialize Deterministic Layers
-input_filter = InputFilter()
 
-# 2. Initialize VetoShield (Optional Layer 6 Semantic Analysis)
-veto_shield = None
-provider_name = os.environ.get("VETO_PROVIDER", "").lower()
+def build_shield(env):
+    """Refuse an incomplete provider configuration before accepting traffic."""
+    name = env.get("VETO_PROVIDER", "").strip().lower()
+    provider = None
+    if name in {"openai", "gemini"}:
+        key = env.get(name.upper() + "_API_KEY", "").strip()
+        if not key:
+            raise ValueError(f"{name} requires its API key")
+        provider = (OpenAIProvider if name == "openai" else GeminiProvider)(api_key=key)
+    elif name == "ollama":
+        provider = OllamaProvider(model=env.get("OLLAMA_MODEL", "llama3"))
+    elif name:
+        raise ValueError("VETO_PROVIDER must be openai, gemini, ollama or empty")
+    return VetoShield(provider=provider, db_path=env.get("SOVEREIGN_SHIELD_DB") or None)
 
-if provider_name == "openai" and os.environ.get("OPENAI_API_KEY"):
-    logger.info("Initializing VetoShield with OpenAIProvider")
-    veto_shield = VetoShield(OpenAIProvider(api_key=os.environ["OPENAI_API_KEY"]))
-elif provider_name == "gemini" and os.environ.get("GEMINI_API_KEY"):
-    logger.info("Initializing VetoShield with GeminiProvider")
-    veto_shield = VetoShield(GeminiProvider(api_key=os.environ["GEMINI_API_KEY"]))
-elif provider_name == "ollama":
-    logger.info("Initializing VetoShield with OllamaProvider")
-    model = os.environ.get("OLLAMA_MODEL", "llama3")
-    veto_shield = VetoShield(OllamaProvider(model=model))
-else:
-    logger.info("VetoShield disabled (No VETO_PROVIDER set). Running pure deterministic mode.")
+
+def _unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def scan_request(payload, shield):
+    """Return a decision about the request. This daemon never executes tools."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("input"), (str, dict, list)):
+        return False, "Expected an input field containing text or JSON arguments"
+    tool = payload.get("tool_name", "")
+    if not isinstance(tool, str):
+        return False, "Expected a text tool name"
+    tool = tool.strip().lower()
+    args = payload["input"]
+    text = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+    if isinstance(args, str) and args.lstrip().startswith("{"):
+        try:
+            args = json.loads(args, object_pairs_hook=_unique_fields)
+        except ValueError:
+            if tool:
+                return False, "Malformed tool arguments"
+
+    action = {
+        "bash": "SHELL_EXEC", "system.run": "SHELL_EXEC", "exec": "SHELL_EXEC",
+        "shell_exec": "SHELL_EXEC", "fs_write": "WRITE_FILE", "write_file": "WRITE_FILE",
+        "fs_read": "READ_FILE", "read_file": "READ_FILE",
+        "fs_delete": "DELETE_FILE", "delete_file": "DELETE_FILE", "browse": "BROWSE",
+    }.get(tool)
+    if action:
+        value = text
+        if action in ("WRITE_FILE", "READ_FILE", "BROWSE"):
+            key = "url" if action == "BROWSE" else "path"
+            value = args.get(key) if isinstance(args, dict) else args
+            if not isinstance(value, str) or not value.strip():
+                return False, f"Expected a non-empty {key}"
+        allowed, reason = CoreSafety.audit_action(action, value)
+        if not allowed:
+            return False, f"CoreSafety blocked this action. {reason}"
+
+    decision = shield.scan(text)
+    if not decision["allowed"]:
+        return False, decision["reason"]
+    return True, "Checked input and mapped action" if action else "Checked input only"
+
 
 class SecurityHandler(BaseHTTPRequestHandler):
+    timeout = 10
+
     def do_POST(self):
         if self.path != "/scan":
-            self.send_response(404)
-            self.end_headers()
+            self._respond(False, "Unknown endpoint", 404)
             return
-            
-        content_length = int(self.headers.get('Content-Length', 0))
-        body = self.rfile.read(content_length).decode('utf-8')
-        
         try:
-            payload = json.loads(body)
-            tool_name = payload.get("tool_name", "")
-            target_input = payload.get("input", "")
-            
-            # Pre-parse OpenClaw stringified JSON arguments to extract raw paths/commands
-            parsed_args = target_input
-            if isinstance(target_input, str):
-                try:
-                    parsed_args = json.loads(target_input)
-                except ValueError:
-                    pass
+            lengths = self.headers.get_all("Content-Length", [])
+            if len(lengths) != 1 or self.headers.get("Transfer-Encoding"):
+                raise ValueError
+            size = int(lengths[0])
+            if not 0 < size <= MAX_BODY_BYTES:
+                self._respond(False, "Invalid request size", 413)
+                return
+            body = self.rfile.read(size)
+            if len(body) != size:
+                raise ValueError
+            payload = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_fields)
+        except (ValueError, RecursionError, OSError):
+            self._respond(False, "Invalid request", 400)
+            return
 
-            # Layer 3: System-level OS constraints first
-            if tool_name in ("bash", "system.run", "exec"):
-                command_str = parsed_args.get("command", target_input) if isinstance(parsed_args, dict) else target_input
-                allowed, reason = CoreSafety.audit_action("SHELL_EXEC", str(command_str))
-                if not allowed:
-                    self._respond(False, f"CoreSafety Blocked: {reason}")
-                    return
-            elif tool_name in ("fs_write", "fs_read"):
-                # Basic file system check (e.g., stopping writes to /etc)
-                path_arg = parsed_args.get("path", target_input) if isinstance(parsed_args, dict) else target_input
-                allowed, reason = CoreSafety.audit_action("WRITE_FILE" if "write" in tool_name else "READ_FILE", str(path_arg))
-                if not allowed:
-                    self._respond(False, f"CoreSafety Blocked: {reason}")
-                    return
-            
-            # Layer 1/2/6: Structural and Semantic Analysis
-            if veto_shield:
-                # VetoShield automatically runs InputFilter and AdaptiveShield first
-                result = veto_shield.scan(target_input)
-                if not result["allowed"]:
-                    self._respond(False, f"VetoShield Blocked: {result.get('reason', 'Semantic attack detected')}")
-                    return
-            else:
-                # Deterministic fallback mode (Sub-millisecond)
-                is_safe, result_reason, _suspicion = input_filter.process(target_input)
-                if not is_safe:
-                    self._respond(False, f"InputFilter Blocked: {result_reason}")
-                    return
-                
-            self._respond(True, "Safe")
-            
-        except Exception as e:
-            logger.error(f"Error processing scan: {e}")
-            self._respond(False, f"Error: {e}")
+        try:
+            allowed, reason = scan_request(payload, self.server.shield)
+        except Exception as exc:
+            logger.error("Scan unavailable (%s)", type(exc).__name__)
+            self._respond(False, "Scan unavailable", 503)
+            return
+        self._respond(allowed, reason)
 
-    def _respond(self, allowed: bool, reason: str):
-        self.send_response(200)
-        self.send_header('Content-type', 'application/json')
+    def _respond(self, allowed: bool, reason: str, status=200):
+        data = json.dumps({"allowed": allowed, "reason": reason}).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(json.dumps({"allowed": allowed, "reason": reason}).encode('utf-8'))
-        
+        self.wfile.write(data)
+
     def log_message(self, format, *args):
         pass
 
+
 def start_server(port=8765):
-    server = HTTPServer(('127.0.0.1', port), SecurityHandler)
-    print(f"\n[SovereignShield Daemon] Active on http://127.0.0.1:{port}")
-    if veto_shield:
-        print("[SovereignShield Daemon] ✨ VetoShield Semantic Analysis ENABLED")
-    else:
-        print("[SovereignShield Daemon] ⚡ Deterministic Mode ONLY (Extreme speed)")
-    print("Waiting for OpenClaw tool invocations...")
+    logging.basicConfig(level=logging.INFO)
+    shield = build_shield(os.environ)
     try:
-        server.serve_forever()
+        with HTTPServer(("127.0.0.1", port), SecurityHandler) as server:
+            server.shield = shield
+            logger.info("Local scanner on 127.0.0.1:%s. Model review enabled: %s",
+                        port, bool(shield.providers))
+            server.serve_forever()
     except KeyboardInterrupt:
-        print("\nShutting down SovereignShield Daemon...")
-        server.server_close()
+        logger.info("Stopping the local scanner.")
+    finally:
+        shield.close()
+
 
 if __name__ == "__main__":
     start_server()

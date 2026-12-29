@@ -19,7 +19,7 @@ import os
 import re
 import sys
 import time
-from .core_safety import FrozenNamespace
+from .core_safety import FrozenNamespace, _hard_stop
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 try:
     from sovereign_shield.hardware_protection import freeze as _hw_freeze
     from sovereign_shield.hardware_protection import verify as _hw_verify
+    from sovereign_shield.hardware_protection import is_protected as _hw_is_protected
     from sovereign_shield.hardware_protection import is_available as _hw_is_available
     _hw_available = _hw_is_available()
     _hw_backend = "hardware" if _hw_available else None
@@ -37,6 +38,7 @@ except ImportError:
     _hw_backend = None
     _hw_freeze = None
     _hw_verify = None
+    _hw_is_protected = None
 
 # ===================================================================
 # PRE-COMPILED DETECTION PATTERNS
@@ -150,7 +152,7 @@ def _create_conscience_seal():
         source_hash_hex = hashlib.sha256(source_bytes).hexdigest()  # For logging
     except Exception as e:
         logger.critical(f"[Conscience] Cannot read source file for sealing: {e}")
-        sys.exit(1)
+        _hard_stop("Conscience source unavailable")
 
     _frozen_buf = None
 
@@ -162,7 +164,7 @@ def _create_conscience_seal():
                 f"Hash: {source_hash_hex[:16]}..."
             )
         except Exception as e:
-            logger.warning(f"[Conscience] Hardware freeze failed: {e}. Using closure-only seal.")
+            raise RuntimeError("Could not establish the Conscience memory seal") from e
 
     # Capture in closure — immune to type.__setattr__
     _sealed_hash = source_hash_bytes
@@ -174,26 +176,25 @@ def _create_conscience_seal():
                 current_hash = hashlib.sha256(f.read()).digest()
         except Exception as e:
             logger.critical(f"[Conscience] INTEGRITY FAULT: Cannot read source: {e}")
-            sys.exit(1)
+            _hard_stop("Conscience source unavailable")
 
         if current_hash != _sealed_hash:
             logger.critical(
                 "[Conscience] INTEGRITY VIOLATION: Source file has been tampered with. "
                 "Terminating immediately."
             )
-            os._exit(1)
+            _hard_stop("Conscience source mismatch")
 
         # Cross-check against hardware-frozen buffer if available
-        if _sealed_buf is not None and _hw_verify is not None:
+        if _sealed_buf is not None:
             try:
-                if not _hw_verify(_sealed_buf, current_hash):
-                    logger.critical(
-                        "[Conscience] INTEGRITY VIOLATION: Hardware seal mismatch. "
-                        "Terminating immediately."
-                    )
-                    os._exit(1)
+                valid = _hw_is_protected(_sealed_buf) and _hw_verify(_sealed_buf, current_hash)
             except Exception:
-                pass  # Hardware check is bonus — closure hash is primary
+                logger.critical("[Conscience] Cannot verify the memory seal.")
+                _hard_stop("Conscience seal verification unavailable")
+            if not valid:
+                logger.critical("[Conscience] Memory seal mismatch.")
+                _hard_stop("Conscience memory seal mismatch")
 
         return True
 
@@ -264,7 +265,7 @@ class Conscience(metaclass=FrozenNamespace):
         _create_conscience_seal(). This method verifies it is intact.
         """
         _verify_conscience_integrity()
-        logger.info("[Conscience] Integrity seal verified (hardware-backed).")
+        logger.info("[Conscience] Integrity seal verified (%s).", _hw_backend or "python")
 
     @classmethod
     def verify_integrity(cls):

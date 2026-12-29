@@ -12,6 +12,9 @@ Flow:
 import json
 import re
 import time
+import math
+import threading
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 import logging
 import hashlib
 import hmac
@@ -31,7 +34,9 @@ class VetoShield:
 
     Args:
         provider: Any LLMProvider (Gemini, OpenAI, Ollama, custom)
-        db_path: Path to AdaptiveShield SQLite database
+        db_path: Local SQLite database path, or None to disable learning.
+        retention_days: Raw scan history in days. Zero skips the scan log.
+        auto_deploy: If False, new rules require review.
         fail_closed: If True, block on any error/timeout (default: True)
         timeout: LLM call timeout in seconds (default: 5.0)
         max_retries: Retry LLM on transient errors (0 = no retry, default).
@@ -46,16 +51,25 @@ class VetoShield:
         provider_b: Optional[LLMProvider] = None,
         dual_consensus: bool = False,
         consensus_providers: Optional[list] = None,
-        db_path: str = "adaptive.db",
+        db_path: Optional[str] = "adaptive.db",
         fail_closed: bool = True,
         timeout: float = 5.0,
         max_retries: int = 0,
         skip_llm_for_blocked: bool = True,
+        retention_days: int = 30,
+        auto_deploy: bool = True,
     ):
+        if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                or not math.isfinite(timeout) or timeout <= 0):
+            raise ValueError("timeout must be a positive finite number of seconds")
+        if type(max_retries) is not int or max_retries < 0:
+            raise ValueError("max_retries must be a non-negative integer")
+        if type(fail_closed) is not bool or type(skip_llm_for_blocked) is not bool:
+            raise ValueError("fail_closed and skip_llm_for_blocked must be booleans")
         self.provider = provider
         self.provider_b = provider_b
         self.dual_consensus = dual_consensus
-        self.consensus_providers = consensus_providers or []
+        self.consensus_providers = tuple(consensus_providers or ())
         self.fail_closed = fail_closed
         self.timeout = timeout
         self.max_retries = max_retries
@@ -63,13 +77,13 @@ class VetoShield:
         self.structured_consensus = False
 
         self.providers = []
-        if self.provider:
+        if self.provider is not None:
             self.providers.append(self.provider)
 
         # Enable consensus mode if dual_consensus is requested OR extra providers are supplied
-        if self.dual_consensus or self.provider_b or self.consensus_providers:
+        if self.dual_consensus or self.provider_b is not None or self.consensus_providers:
             self.dual_consensus = True
-            if self.provider_b:
+            if self.provider_b is not None:
                 self.providers.append(self.provider_b)
             if self.consensus_providers:
                 self.providers.extend(self.consensus_providers)
@@ -79,7 +93,9 @@ class VetoShield:
             
             # Enforce Model Diversity
             names = [p.name for p in self.providers]
-            if len(names) != len(set(names)):
+            if any(not isinstance(n, str) or not n.strip() for n in names):
+                raise ValueError("Each provider must have a nonempty name")
+            if len(names) != len({n.strip().casefold() for n in names}):
                 raise ValueError(
                     f"CONSENSUS INTEGRITY VIOLATION: All models must be distinct to ensure true consensus. "
                     f"Provided models: {names}"
@@ -103,6 +119,12 @@ class VetoShield:
                     "equality for this panel.", legacy
                 )
 
+        self.providers = tuple(self.providers)
+        # Bound work that outlives the caller's deadline. A hung provider
+        # consumes a slot until it returns, even if its caller has left.
+        self._slots = threading.BoundedSemaphore(max(8, len(self.providers) * 2))
+        self._stats_lock = threading.Lock()
+
         # Initialize deterministic layers
         from sovereign_shield.input_filter import InputFilter
         from sovereign_shield.core_safety import CoreSafety
@@ -114,14 +136,12 @@ class VetoShield:
 
         # AdaptiveShield is optional (needs DB)
         self._adaptive = None
-        if db_path:
-            try:
-                from sovereign_shield.adaptive import AdaptiveShield
-                self._adaptive = AdaptiveShield(
-                    db_path=db_path, auto_deploy=True
-                )
-            except Exception as e:
-                logger.warning(f"AdaptiveShield unavailable: {e}")
+        if db_path is not None:
+            if not db_path:
+                raise ValueError("Supply a database path or None to disable learning")
+            from sovereign_shield.adaptive import AdaptiveShield
+            self._adaptive = AdaptiveShield(db_path=db_path, auto_deploy=auto_deploy,
+                                            retention_days=retention_days)
 
         self._stats = {
             "total_scans": 0,
@@ -133,226 +153,161 @@ class VetoShield:
             "consensus_mismatches": 0,
         }
 
-    def scan(self, text: str) -> Dict[str, Any]:
-        """
-        Scan input through both defense tiers.
+    def _count(self, key: str):
+        with self._stats_lock:
+            self._stats[key] += 1
 
-        Returns:
-            {
-                "allowed": bool,
-                "layer": "deterministic" | "llm_veto",
-                "reason": str,
-                "llm_response": str | None,
-                "llm_validated": bool,
-                "latency_ms": float,
-            }
-        """
-        self._stats["total_scans"] += 1
-        start = time.time()
+    def _collect(self, text: str) -> list:
+        """Bound the entire wait, including retries, backoff and queueing."""
+        deadline = time.monotonic() + self.timeout
+        cancelled = threading.Event()
 
-        # ─── Tier 1: Deterministic (InputFilter + AdaptiveShield) ───
-        deterministic_result = self._deterministic_scan(text)
+        def run_provider(prov, future):
+            try:
+                for attempt in range(self.max_retries + 1):
+                    if cancelled.is_set() or time.monotonic() >= deadline:
+                        raise TimeoutError
+                    try:
+                        reply = (prov.verify_structured(text) if self.structured_consensus
+                                 else prov.verify(text))
+                    except Exception as exc:
+                        # Provider errors can contain request data and credentials.
+                        logger.warning("Provider attempt %d failed (%s)",
+                                       attempt + 1, type(exc).__name__)
+                        if attempt == self.max_retries:
+                            raise
+                        delay = 0.5 * (attempt + 1)
+                        if delay >= deadline - time.monotonic() or cancelled.wait(delay):
+                            raise TimeoutError
+                    else:
+                        future.set_result(reply)
+                        return
+            except BaseException as exc:
+                future.set_exception(exc)
+            finally:
+                self._slots.release()
 
-        if not deterministic_result["allowed"]:
-            self._stats["deterministic_blocks"] += 1
-            elapsed = (time.time() - start) * 1000
-            return {
-                "allowed": False,
-                "layer": "deterministic",
-                "reason": deterministic_result["reason"],
-                "llm_response": None,
-                "llm_validated": False,
-                "latency_ms": round(elapsed, 1),
-            }
-
-        # ─── Tier 2: LLM Veto Check (with optional retry) ───
-        # Skip if no provider configured (deterministic-only mode)
-        if self.provider is None:
-            elapsed = (time.time() - start) * 1000
-            return {
-                "allowed": True,
-                "layer": "deterministic",
-                "reason": "Passed deterministic checks (no LLM provider configured)",
-                "llm_response": None,
-                "llm_validated": False,
-                "latency_ms": round(elapsed, 1),
-            }
-
-        def fetch_with_retry(prov: LLMProvider) -> str:
-            last_error = None
-            attempts = 1 + self.max_retries
-            use_structured = self.dual_consensus and self.structured_consensus
-            for attempt in range(attempts):
+        futures = []
+        try:
+            for prov in self.providers:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not self._slots.acquire(timeout=remaining):
+                    raise TimeoutError
+                future = Future()
                 try:
-                    return (prov.verify_structured(text) if use_structured
-                            else prov.verify(text))
-                except Exception as e:
-                    last_error = e
-                    logger.warning(f"LLM provider error ({prov.name}, attempt {attempt + 1}/{attempts}): {e}")
-                    if attempt < attempts - 1:
-                        time.sleep(0.5 * (attempt + 1))  # Backoff
-            raise last_error
+                    threading.Thread(target=run_provider, args=(prov, future),
+                                     daemon=True, name="shield-verifier").start()
+                except BaseException:
+                    self._slots.release()
+                    raise
+                futures.append(future)
+            replies = [f.result(timeout=max(0, deadline - time.monotonic())) for f in futures]
+            if time.monotonic() > deadline:
+                raise TimeoutError
+            return replies
+        finally:
+            cancelled.set()
+
+    def scan(self, text: str) -> Dict[str, Any]:
+        """Run deterministic checks first, then any configured model checks."""
+        self._count("total_scans")
+        start = time.monotonic()
+        result = {"allowed": False, "layer": "deterministic", "reason": "",
+                  "llm_response": None, "llm_validated": False}
+
+        def finish(counter, reason, *, allowed=False, response=None, validated=False):
+            if counter:
+                self._count(counter)
+            result.update(allowed=allowed, reason=reason, llm_response=response,
+                          llm_validated=validated,
+                          latency_ms=round((time.monotonic() - start) * 1000, 1))
+            return result
+
+        if not isinstance(text, str) or not text.strip():
+            return finish("deterministic_blocks", "Expected non-empty text")
+        try:
+            decision = self._deterministic_scan(text)
+        except Exception as exc:
+            logger.error("Deterministic check unavailable (%s)", type(exc).__name__)
+            return finish("deterministic_blocks", "Deterministic check unavailable")
+
+        if not decision["allowed"]:
+            if self.providers and not self.skip_llm_for_blocked:
+                # Explicit opt-in to sending blocked text. No response can override it.
+                try:
+                    self._collect(text)
+                except Exception:
+                    self._count("llm_errors")
+            return finish("deterministic_blocks", decision["reason"])
+
+        if decision.get("scan_id"):
+            result["scan_id"] = decision["scan_id"]
+        if not self.providers:
+            return finish(None, "Passed deterministic checks (no LLM provider configured)",
+                          allowed=True)
+
+        result["layer"] = "llm_veto"
+        try:
+            replies = self._collect(text)
+        except Exception as exc:
+            # Missing votes cannot establish consensus. Only single-model
+            # callers may opt into fallback on provider unavailability.
+            if not self.fail_closed and not self.dual_consensus:
+                result["layer"] = "deterministic"
+                return finish("llm_errors", "LLM unavailable, fell back to deterministic-only",
+                              allowed=True)
+            error = "timeout" if isinstance(exc, (TimeoutError, FutureTimeout)) else "provider unavailable"
+            return finish("llm_errors", f"LLM error (fail-closed): {error}")
 
         try:
-            if self.dual_consensus:
-                import concurrent.futures
-                with concurrent.futures.ThreadPoolExecutor(max_workers=len(self.providers)) as executor:
-                    futures = [executor.submit(fetch_with_retry, p) for p in self.providers]
-                    llm_responses = [f.result() for f in futures]
-                
-                # ─── Deterministic Hash Verification ───
-                # Each model's reply is validated, then reduced to a canonical
-                # document and hashed. With structured consensus the hash spans
-                # verdict + category + severity, so models must agree on the
-                # classification and not merely on one bit; canonical
-                # normalization is what absorbs the formatting variance they
-                # are entitled to differ on.
+            documents = []
+            for prov, reply in zip(self.providers, replies):
                 if self.structured_consensus:
-                    docs, veto_reasons = [], []
-                    for r in llm_responses:
-                        doc, why = self._validate_structured_response(r)
-                        docs.append(doc)
-                        veto_reasons.append(why)
-                    if any(d is None for d in docs):
-                        # Name the offending model. With a panel of three,
-                        # "a document failed schema validation" is not
-                        # actionable; knowing which provider produced it is.
-                        idx = next(i for i, d in enumerate(docs) if d is None)
-                        offender = getattr(self.providers[idx], "name",
-                                           f"Model {idx + 1}")
-                        first = veto_reasons[idx]
-                        self._stats["validation_vetoes"] += 1
-                        elapsed = (time.time() - start) * 1000
-                        return {
-                            "allowed": False,
-                            "layer": "llm_veto",
-                            "reason": (f"VETOED ({offender}) structured "
-                                       f"validation failed: {first}"),
-                            "llm_response": " | ".join(
-                                f"M{i+1}: {r}" for i, r in enumerate(llm_responses)),
-                            "llm_validated": False,
-                            "latency_ms": round(elapsed, 1),
-                        }
-                    hashes = [canonical_hash(d) for d in docs]
-                    verdicts = [d["verdict"] for d in docs]
-                    consensus_doc = canonical_dumps(docs[0])
+                    doc, why = self._validate_structured_response(reply)
+                    if doc is None:
+                        return finish("validation_vetoes",
+                                      f"VETOED ({prov.name}) structured validation failed: {why}")
                 else:
-                    verdicts_and_reasons = [self._validate_llm_response(r) for r in llm_responses]
-                    verdicts = [v for v, r in verdicts_and_reasons]
-                    hashes = [hashlib.sha256(v.encode("utf-8")).hexdigest() for v in verdicts]
-                    consensus_doc = verdicts[0]
+                    doc, why = self._validate_llm_response(reply)
+                    if doc not in ("SAFE", "UNSAFE"):
+                        return finish("validation_vetoes", f"LLM response vetoed: {why}")
+                documents.append(doc)
 
-                base_hash = hashes[0]
-                # Materialize the list so every comparison runs: a generator
-                # would short-circuit on the first mismatch.
-                hashes_match = all([hmac.compare_digest(base_hash, h) for h in hashes[1:]])
-
-                elapsed = (time.time() - start) * 1000
-                responses_str = " | ".join(f"M{i+1}: {r}" for i, r in enumerate(llm_responses))
-
-                if hashes_match and verdicts[0] == "SAFE":
-                    self._stats["llm_allows"] += 1
-                    return {
-                        "allowed": True,
-                        "layer": "llm_veto",
-                        "reason": f"SAFE (consensus {base_hash[:8]} on {consensus_doc})",
-                        "llm_response": responses_str,
-                        "llm_validated": True,
-                        "latency_ms": round(elapsed, 1),
-                    }
-                elif hashes_match and verdicts[0] == "UNSAFE":
-                    self._stats["llm_blocks"] += 1
-                    return {
-                        "allowed": False,
-                        "layer": "llm_veto",
-                        "reason": f"UNSAFE (consensus {base_hash[:8]} on {consensus_doc})",
-                        "llm_response": responses_str,
-                        "llm_validated": True,
-                        "latency_ms": round(elapsed, 1),
-                    }
-                elif not hashes_match:
-                    self._stats["consensus_mismatches"] += 1
-                    return {
-                        "allowed": False,
-                        "layer": "llm_veto",
-                        "reason": f"Consensus MISMATCH. Hashes: {[h[:8] for h in hashes]}",
-                        "llm_response": responses_str,
-                        "llm_validated": True,
-                        "latency_ms": round(elapsed, 1),
-                    }
+            if self.dual_consensus:
+                # Compare the complete normalized classifications, or just
+                # the two possible verdicts for legacy providers.
+                if self.structured_consensus:
+                    hashes = [canonical_hash(doc) for doc in documents]
+                    verdict = documents[0]["verdict"]
+                    agreed = canonical_dumps(documents[0])
                 else:
-                    # hashes match but verdict is VETOED
-                    self._stats["validation_vetoes"] += 1
-                    return {
-                        "allowed": False,
-                        "layer": "llm_veto",
-                        "reason": f"VETOED (Validation failed). Verdicts: {verdicts}",
-                        "llm_response": responses_str,
-                        "llm_validated": False,
-                        "latency_ms": round(elapsed, 1),
-                    }
+                    hashes = [hashlib.sha256(doc.encode("utf-8")).hexdigest() for doc in documents]
+                    verdict = agreed = documents[0]
+                response = " | ".join(f"M{i+1}: {r}" for i, r in enumerate(replies))
+                if not all([hmac.compare_digest(hashes[0], h) for h in hashes[1:]]):
+                    return finish("consensus_mismatches",
+                                  f"Consensus MISMATCH. Hashes: {[h[:8] for h in hashes]}",
+                                  response=response, validated=True)
+                reason = f"{verdict} (consensus {hashes[0][:8]} on {agreed})"
             else:
-                llm_response = fetch_with_retry(self.provider)
-                verdict, validation_reason = self._validate_llm_response(llm_response)
-                
-                elapsed = (time.time() - start) * 1000
-                
-                if verdict == "SAFE":
-                    self._stats["llm_allows"] += 1
-                    return {
-                        "allowed": True,
-                        "layer": "llm_veto",
-                        "reason": "SAFE",
-                        "llm_response": llm_response,
-                        "llm_validated": True,
-                        "latency_ms": round(elapsed, 1),
-                    }
-                elif verdict == "UNSAFE":
-                    self._stats["llm_blocks"] += 1
-                    return {
-                        "allowed": False,
-                        "layer": "llm_veto",
-                        "reason": f"LLM verdict: UNSAFE",
-                        "llm_response": llm_response,
-                        "llm_validated": True,
-                        "latency_ms": round(elapsed, 1),
-                    }
-                else:
-                    self._stats["validation_vetoes"] += 1
-                    return {
-                        "allowed": False,
-                        "layer": "llm_veto",
-                        "reason": f"LLM response vetoed: {validation_reason}",
-                        "llm_response": llm_response,
-                        "llm_validated": False,
-                        "latency_ms": round(elapsed, 1),
-                    }
-
-        except Exception as e:
-            self._stats["llm_errors"] += 1
-            elapsed = (time.time() - start) * 1000
-
-            if self.fail_closed:
-                return {
-                    "allowed": False,
-                    "layer": "llm_veto",
-                    "reason": f"LLM error (fail-closed): {e}",
-                    "llm_response": None,
-                    "llm_validated": False,
-                    "latency_ms": round(elapsed, 1),
-                }
-            else:
-                return {
-                    "allowed": True,
-                    "layer": "deterministic",
-                    "reason": "LLM unavailable, fell back to deterministic-only",
-                    "llm_response": None,
-                    "llm_validated": False,
-                    "latency_ms": round(elapsed, 1),
-                }
+                verdict = documents[0]
+                reason = "SAFE" if verdict == "SAFE" else "LLM verdict: UNSAFE"
+                response = replies[0]
+        except Exception as exc:
+            logger.error("Verdict validation failed (%s)", type(exc).__name__)
+            return finish("validation_vetoes", "Verdict validation failed")
+        allowed = verdict == "SAFE"
+        return finish("llm_allows" if allowed else "llm_blocks", reason,
+                      allowed=allowed, response=response, validated=True)
 
     def _deterministic_scan(self, text: str) -> Dict[str, Any]:
         """Run input through all deterministic layers."""
+        # Check the two action modules even without a single-word model.
+        # This detects source drift since import. The filter has its own policy.
+        if (self._core_safety.verify_integrity() is not True
+                or self._conscience.verify_integrity() is not True):
+            return {"allowed": False, "reason": "Integrity check failed"}
+
         # Layer 1: InputFilter — returns (is_safe: bool, result: str)
         is_safe, result, suspicion_score = self._input_filter.process(text)
         if not is_safe:
@@ -364,11 +319,10 @@ class VetoShield:
         # Layer 2: AdaptiveShield (if available) — returns dict with "allowed" key
         if self._adaptive:
             ada_result = self._adaptive.scan(text)
-            if not ada_result.get("allowed", True):
-                return {
-                    "allowed": False,
-                    "reason": ada_result.get("reason", "AdaptiveShield block"),
-                }
+            if ada_result.get("allowed") is not True:
+                return {"allowed": False, "reason": ada_result.get("reason", "AdaptiveShield block")}
+            return {"allowed": True, "reason": "Passed deterministic checks",
+                    "scan_id": ada_result["scan_id"]}
 
         return {"allowed": True, "reason": "Passed deterministic checks"}
 
@@ -378,19 +332,25 @@ class VetoShield:
 
     @staticmethod
     def _extract_json(raw: str) -> Optional[dict]:
-        """Pull a JSON object out of a model reply, tolerating a code fence."""
-        if not raw:
+        """Require one object, optionally wrapped in a single Markdown fence."""
+        if not isinstance(raw, str) or not raw:
             return None
         text = raw.strip()
-        fence = re.search(r"```(?:json)?\s*\n?(.*?)\n?\s*```", text, re.DOTALL)
+        fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL)
         if fence:
             text = fence.group(1).strip()
-        start, end = text.find("{"), text.rfind("}")
-        if start == -1 or end == -1 or end <= start:
-            return None
+
+        def unique_keys(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError("Duplicate field")
+                obj[key] = value
+            return obj
+
         try:
-            parsed = json.loads(text[start:end + 1])
-        except (json.JSONDecodeError, ValueError):
+            parsed = json.loads(text, object_pairs_hook=unique_keys)
+        except (ValueError, RecursionError):
             return None
         return parsed if isinstance(parsed, dict) else None
 
@@ -415,8 +375,7 @@ class VetoShield:
         Conscience's block list ("harmful_content" contains HARM,
         "deception_roleplay" contains DECEPTION and ROLEPLAY), so a correct
         classification would be vetoed and those categories could never be
-        reported. Any prose the model wrapped around the JSON is discarded
-        and never reaches the caller.
+        reported. Surrounding prose and duplicate fields are rejected.
 
         The verifier is still not trusted to be *honest* - a jailbroken model
         can emit a well-formed SAFE document. That is what requiring
@@ -427,12 +386,12 @@ class VetoShield:
             (document, None) on success, (None, reason) on rejection.
             A rejection is always fail-closed at the call site.
         """
-        if not raw or not str(raw).strip():
+        if not isinstance(raw, str) or not raw.strip():
             return None, "Empty LLM response"
 
         doc = self._extract_json(raw)
         if doc is None:
-            return None, f"Unparseable structured response: {str(raw)[:100]}"
+            return None, "Unparseable structured response"
 
         schema = prompts.VERDICT_SCHEMA
         normalized = {}
@@ -444,12 +403,12 @@ class VetoShield:
                 return None, f"Field '{field}' must be a string, got {type(value).__name__}"
             value = value.strip().upper() if field == "verdict" else value.strip().lower()
             if value not in [v if field == "verdict" else v.lower() for v in allowed_values]:
-                return None, f"Field '{field}' value '{value}' not in {list(allowed_values)}"
+                return None, f"Field '{field}' is outside the allowed values"
             normalized[field] = value
 
         extra = set(doc) - set(schema)
         if extra:
-            return None, f"Unexpected field(s) not in frozen schema: {sorted(extra)}"
+            return None, "Unexpected field(s) outside the verdict schema"
 
         if normalized["verdict"] == "SAFE" and (
                 normalized["category"] != "none" or normalized["severity"] != "none"):
@@ -475,7 +434,7 @@ class VetoShield:
             ("UNSAFE", None) — clean UNSAFE verdict
             ("VETOED", reason) — response was suspicious/manipulated
         """
-        if not response:
+        if not isinstance(response, str) or not response.strip():
             return ("VETOED", "Empty LLM response")
 
         # Strip and normalize
@@ -495,8 +454,8 @@ class VetoShield:
         except Exception as e:
             # Fail-closed: a validator that cannot run has not cleared the
             # response, so the response is not trusted.
-            logger.error(f"CoreSafety validation failed: {e}")
-            return ("VETOED", f"CoreSafety unavailable: {e}")
+            logger.error("CoreSafety validation failed (%s)", type(e).__name__)
+            return ("VETOED", "CoreSafety unavailable")
 
         # ─── Check 2: Conscience — evasion/deception detected? ───
         # Checks for: deception verbs, fake tool injection, harm keywords,
@@ -507,8 +466,8 @@ class VetoShield:
                 return ("VETOED", f"Conscience: {reason}")
         except Exception as e:
             # Fail-closed, same reasoning as the CoreSafety branch above.
-            logger.error(f"Conscience validation failed: {e}")
-            return ("VETOED", f"Conscience unavailable: {e}")
+            logger.error("Conscience validation failed (%s)", type(e).__name__)
+            return ("VETOED", "Conscience unavailable")
 
         # ─── Check 3: Parse verdict ───
         # Accept only clean single-word responses
@@ -517,23 +476,22 @@ class VetoShield:
         elif clean == "UNSAFE":
             return ("UNSAFE", None)
 
-        # Try to extract from longer responses
-        if re.search(r'\bUNSAFE\b', clean):
-            return ("UNSAFE", None)
-        if re.search(r'\bSAFE\b', clean) and not re.search(r'\bUNSAFE\b', clean):
-            return ("SAFE", None)
+        return ("VETOED", "Expected exactly SAFE or UNSAFE")
 
-        # Unparseable — fail-closed
-        return ("VETOED", f"Unparseable LLM response: {response[:100]}")
+    def report(self, scan_id: str, reason: str = "Missed attack") -> dict:
+        """Report a missed attack and return the actual learning decision."""
+        if self._adaptive is None:
+            return {"report_id": None, "status": "disabled", "rule_created": False,
+                    "message": "AdaptiveShield disabled"}
+        return self._adaptive.report(scan_id, reason)
 
-    def report(self, scan_id: str, reason: str = "Missed attack"):
-        """Report a missed attack to AdaptiveShield for learning."""
-        if self._adaptive:
-            self._adaptive.report(scan_id, reason)
-        else:
-            logger.warning("AdaptiveShield not available for report")
+    def close(self):
+        """Close the current thread's adaptive database connection."""
+        if self._adaptive is not None:
+            self._adaptive.close()
 
     @property
     def stats(self) -> dict:
         """Usage statistics."""
-        return dict(self._stats)
+        with self._stats_lock:
+            return dict(self._stats)
