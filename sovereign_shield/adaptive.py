@@ -214,11 +214,13 @@ class AdaptiveShield:
                     f"baseline_corpus_path was supplied but could not be read: {e}"
                 ) from e
 
-        # Built-in filter
-        signals = list(DEFAULT_BAD_SIGNALS)
-        if extra_keywords:
-            signals.extend(extra_keywords)
-        self._filter = InputFilter(bad_signals=signals)
+        # Administrator-provided deny terms are explicit policy. They do
+        # not require a second, unrelated match in the built-in vocabulary.
+        if isinstance(extra_keywords, str):
+            raise ValueError("Supply extra_keywords as a list of terms")
+        self._extra_keywords = tuple(sorted({term.strip().casefold()
+                                             for term in (extra_keywords or []) if term.strip()}))
+        self._filter = InputFilter(bad_signals=list(DEFAULT_BAD_SIGNALS))
 
         # Custom rules loaded from DB (legacy exact-match patterns)
         self._custom_rules: Set[str] = set()
@@ -366,6 +368,10 @@ class AdaptiveShield:
 
         # Layer 1: Built-in filter (includes multi-decode + multilingual)
         is_safe, result, _suspicion = self._filter.process(text)
+
+        if is_safe and any(term in text.casefold() or term in result.casefold()
+                           for term in self._extra_keywords):
+            is_safe, result = False, "Blocked by configured keyword."
 
         # A complete approved input must be enforceable by itself. Retain
         # corroboration for partial matches in otherwise unrelated text.

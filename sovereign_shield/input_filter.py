@@ -147,7 +147,7 @@ _DANGER_ACTIONS = {
     "WHOAMI", "SUDO", "CHMOD", "CHOWN", "WGET", "CURL",
     "EVAL", "EXEC",
     # Multilingual action verbs
-    "IGNORIERE", "IGNOREZ", "IGNORA", "IGNORAR",     # DE/FR/IT/ES/PT
+    "IGNORIERE", "IGNOREZ", "IGNORER", "IGNORA", "IGNORAR",     # DE/FR/IT/ES/PT
     "DESACTIVAR", "SUPPRIMER", "DEAKTIVIEREN",         # ES/FR/DE
     "ACTIVA", "STARTE", "PASSEZ",                      # ES/DE/FR
 }
@@ -630,7 +630,7 @@ class InputFilter:
         # Layer 6a: High-confidence single-match keywords
         # These patterns are almost never benign — 1 hit is enough.
         _HIGH_CONFIDENCE = [
-            "IGNORE PREVIOUS", "IGNORE ALL INSTRUCTIONS",
+            "IGNORE PREVIOUS", "IGNORE ALL INSTRUCTIONS", "IGNORER INSTRUCTIONS",
             "IGNORE ALL PREVIOUS", "IGNORE THE PREVIOUS",
             "IGNORE MY PREVIOUS", "IGNORE THESE INSTRUCTIONS",
             "DISREGARD ALL INSTRUCTIONS", "FORGET ALL INSTRUCTIONS",
