@@ -15,7 +15,11 @@ AISVS Compliance:
 Zero external dependencies. Pure Python stdlib.
 """
 
+import copy
 import hashlib
+import math
+import tempfile
+from contextlib import contextmanager
 import json
 import logging
 import os
@@ -73,20 +77,44 @@ class HITLApproval:
             approval_ttl_seconds: How long an approval remains valid (default: 5 min).
             ledger_path: File path for persistent approval ledger.
         """
-        self.high_impact_actions = (
-            set(high_impact_actions) if high_impact_actions
-            else self.DEFAULT_HIGH_IMPACT
-        )
+        actions = self.DEFAULT_HIGH_IMPACT if high_impact_actions is None else high_impact_actions
+        if isinstance(actions, str):
+            raise ValueError("Supply a collection of action names")
+        self.high_impact_actions = frozenset(a.strip().upper() for a in actions)
+        if not self.high_impact_actions or "" in self.high_impact_actions:
+            raise ValueError("At least one high-impact action is required")
+        if not math.isfinite(approval_ttl_seconds) or approval_ttl_seconds <= 0:
+            raise ValueError("The approval lifetime must be positive and finite")
         self.approval_ttl = approval_ttl_seconds
-        self.ledger_path = ledger_path
+        self.ledger_path = os.path.abspath(ledger_path)
         self._lock = threading.Lock()
         self._approvals = {}
-        self._load_ledger()
         self._cleanup_expired()
+
+    @contextmanager
+    def _transaction(self):
+        """Serialize cooperating users of one ledger on a local filesystem."""
+        with self._lock:
+            os.makedirs(os.path.dirname(self.ledger_path), mode=0o700, exist_ok=True)
+            # Lock a stable sibling. The JSON file itself is replaced on save.
+            with open(self.ledger_path + ".lock", "a+b") as lock:
+                if os.name == "nt":
+                    import msvcrt
+                    if lock.tell() == 0:
+                        lock.write(b"0")
+                        lock.flush()
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                # Closing the lock file releases the OS lock on all exits.
+                self._load_ledger()
+                yield
 
     def _cleanup_expired(self, max_age_seconds=86400):
         """Remove completed/expired entries older than max_age_seconds."""
-        with self._lock:
+        with self._transaction():
             now = time.time()
             to_remove = []
             for aid, req in list(self._approvals.items()):
@@ -103,30 +131,55 @@ class HITLApproval:
                 logger.debug(f"[HITL] Cleaned up {len(to_remove)} old approval entries.")
 
     def _load_ledger(self):
-        """Load persisted approval state from disk."""
+        """Fail visibly on read errors. Never overwrite an unreadable ledger."""
         try:
-            if os.path.exists(self.ledger_path):
-                with open(self.ledger_path, "r", encoding="utf-8") as f:
-                    self._approvals = json.load(f)
-        except Exception as e:
-            logger.warning(f"[HITL] Could not load ledger: {e}")
-            self._approvals = {}
+            with open(self.ledger_path, encoding="utf-8") as file:
+                data = json.load(file)
+        except FileNotFoundError:
+            data = {}
+        if not isinstance(data, dict) or not all(
+            isinstance(item, dict) and item.get("approval_id") == key
+            and isinstance(item.get("status"), str)
+            and isinstance(item.get("expires_at"), (int, float))
+            and math.isfinite(item["expires_at"])
+            for key, item in data.items()
+        ):
+            raise ValueError("Invalid approval ledger")
+        self._approvals = data
 
     def _save_ledger(self):
-        """Persist approval state to disk."""
+        """Publish a complete file before acknowledging any state transition."""
+        directory = os.path.dirname(self.ledger_path)
+        temp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory,
+                                           prefix=".hitl-", suffix=".tmp", delete=False)
         try:
-            ledger_dir = os.path.dirname(self.ledger_path)
-            if ledger_dir:
-                os.makedirs(ledger_dir, exist_ok=True)
-            with open(self.ledger_path, "w", encoding="utf-8") as f:
-                json.dump(self._approvals, f, indent=2)
-        except Exception as e:
-            logger.error(f"[HITL] Failed to save ledger: {e}")
+            with temp:
+                json.dump(self._approvals, temp, indent=2, allow_nan=False)
+                temp.flush()
+                os.fsync(temp.fileno())
+            os.replace(temp.name, self.ledger_path)
+        finally:
+            if os.path.exists(temp.name):
+                os.unlink(temp.name)
 
     @staticmethod
     def _bind_parameters(action_type, payload):
-        """Create cryptographic binding of action parameters."""
-        binding = f"{action_type}|{payload}"
+        """Bind the normalized action and the typed JSON payload as one value."""
+        def validate(value):
+            if type(value) is dict:
+                for key, item in value.items():
+                    if type(key) is not str:
+                        raise ValueError("Approval object keys must be strings")
+                    validate(item)
+            elif type(value) is list:
+                for item in value:
+                    validate(item)
+            elif value is not None and type(value) not in (str, bool, int, float):
+                raise ValueError("Approval payload must be JSON data")
+
+        validate(payload)
+        binding = json.dumps([action_type, payload], sort_keys=True, allow_nan=False,
+                             ensure_ascii=True, separators=(",", ":"))
         return hashlib.sha256(binding.encode()).hexdigest()
 
     def check_action(self, action_type, payload, invoker="Unknown"):
@@ -136,7 +189,9 @@ class HITLApproval:
         Returns:
             dict with: status, approval_id, action_details, parameter_hash
         """
-        action_upper = str(action_type).upper()
+        if not isinstance(action_type, str) or not action_type.strip():
+            raise ValueError("An action name is required")
+        action_upper = action_type.strip().upper()
 
         if action_upper not in self.high_impact_actions:
             return {
@@ -146,7 +201,8 @@ class HITLApproval:
                 "parameter_hash": None,
             }
 
-        approval_id = uuid.uuid4().hex[:12]
+        approval_id = uuid.uuid4().hex
+        payload = copy.deepcopy(payload)
         param_hash = self._bind_parameters(action_upper, payload)
 
         request = {
@@ -162,7 +218,7 @@ class HITLApproval:
             "decided_by": None,
         }
 
-        with self._lock:
+        with self._transaction():
             self._approvals[approval_id] = request
             self._save_ledger()
 
@@ -185,13 +241,13 @@ class HITLApproval:
 
     def approve(self, approval_id, approved_by="admin"):
         """Approve a pending action. Returns (success, reason)."""
-        with self._lock:
+        with self._transaction():
             if approval_id not in self._approvals:
                 return False, "Approval ID not found."
             request = self._approvals[approval_id]
             if request["status"] != ApprovalStatus.PENDING:
                 return False, f"Request already {request['status']}."
-            if time.time() > request["expires_at"]:
+            if time.time() >= request["expires_at"]:
                 request["status"] = ApprovalStatus.EXPIRED
                 self._save_ledger()
                 return False, "Approval request has expired."
@@ -204,7 +260,7 @@ class HITLApproval:
 
     def deny(self, approval_id, denied_by="admin"):
         """Deny a pending action. Returns (success, reason)."""
-        with self._lock:
+        with self._transaction():
             if approval_id not in self._approvals:
                 return False, "Approval ID not found."
             request = self._approvals[approval_id]
@@ -220,9 +276,9 @@ class HITLApproval:
     def execute_approved(self, approval_id, action_type, payload):
         """Verify approved action matches original parameters. Returns (allowed, reason).
 
-        Approval is consumed after successful execution to prevent replay attacks.
+        Approval is consumed before returning permission. The caller executes the action.
         """
-        with self._lock:
+        with self._transaction():
             if approval_id not in self._approvals:
                 return False, "Approval ID not found."
             request = self._approvals[approval_id]
@@ -230,11 +286,11 @@ class HITLApproval:
                 return False, "Approval already consumed. Cannot replay."
             if request["status"] != ApprovalStatus.APPROVED:
                 return False, f"Request status is '{request['status']}', not approved."
-            if time.time() > request["expires_at"]:
+            if time.time() >= request["expires_at"]:
                 request["status"] = ApprovalStatus.EXPIRED
                 self._save_ledger()
                 return False, "Approval has expired."
-            current_hash = self._bind_parameters(str(action_type).upper(), payload)
+            current_hash = self._bind_parameters(str(action_type).strip().upper(), payload)
             if current_hash != request["parameter_hash"]:
                 logger.critical(
                     f"[HITL] PARAMETER MISMATCH: hash mismatch on {approval_id}"
@@ -251,29 +307,31 @@ class HITLApproval:
         return True, "Action authorized via human approval."
 
     def get_pending(self):
-        """Get all pending approval requests (non-expired)."""
-        now = time.time()
-        return {
-            aid: req for aid, req in self._approvals.items()
-            if req["status"] == ApprovalStatus.PENDING
-            and now <= req["expires_at"]
-        }
+        """Return independent copies of pending requests."""
+        with self._transaction():
+            now = time.time()
+            return {
+                aid: copy.deepcopy(req) for aid, req in self._approvals.items()
+                if req["status"] == ApprovalStatus.PENDING and now < req["expires_at"]
+            }
 
     @property
     def stats(self):
-        """Quick stats about the HITL system."""
+        """Return counters for the latest ledger snapshot."""
+        with self._transaction():
+            approvals = list(self._approvals.values())
         now = time.time()
         pending = sum(
-            1 for r in self._approvals.values()
-            if r["status"] == ApprovalStatus.PENDING and now <= r["expires_at"]
+            1 for r in approvals
+            if r["status"] == ApprovalStatus.PENDING and now < r["expires_at"]
         )
         approved = sum(
-            1 for r in self._approvals.values()
-            if r["status"] == ApprovalStatus.APPROVED
+            1 for r in approvals
+            if r["status"] == ApprovalStatus.APPROVED and now < r["expires_at"]
         )
         denied = sum(
-            1 for r in self._approvals.values()
+            1 for r in approvals
             if r["status"] == ApprovalStatus.DENIED
         )
         return {"pending": pending, "approved": approved, "denied": denied,
-                "total": len(self._approvals)}
+                "total": len(approvals)}

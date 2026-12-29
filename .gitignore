@@ -55,3 +55,12 @@ ROADMAP.md
 .env
 .venv/
 venv/
+
+# Runtime approvals and local logs
+hitl_ledger.json
+*.json.lock
+.hitl-*.tmp
+/logs/
+*.db-journal
+*.db-wal
+*.db-shm

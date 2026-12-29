@@ -159,33 +159,25 @@ The daemon has separate process state. It cannot force another program to consul
 
 ### 5. HITLApproval (Human-in-the-Loop)
 
-Pauses high-impact actions for explicit human approval before execution. Prevents autonomous AI agents from performing dangerous operations (DEPLOY, DELETE_FILE, DROP_DATABASE, etc.) without human oversight.
+Call HITLApproval after your deterministic action checks. Stop when a review is required. Only dispatch the exact action when its authorization succeeds.
+
+Use a separate, access-controlled local ledger per application. It contains action parameters and reviewer names in plaintext. Authenticate the human reviewer in your application and restrict access to approval methods. An approval ID alone is insufficient proof of identity.
+
+On the current branch, cooperating processes lock and reread the ledger before each transition. Permission is returned only after consumption has been saved. A successful authorization does not execute the action. Network filesystems and untrusted writers are outside this model. Treat storage errors as a denial and investigate. Re-request outstanding approvals after upgrading from the earlier string binding. The new format distinguishes typed JSON values such as 1 and "1".
 
 ```python
 from sovereign_shield import HITLApproval
 
-hitl = HITLApproval(ledger_path="hitl_ledger.json")
+hitl = HITLApproval(ledger_path="data/hitl_ledger.json")
+request = hitl.check_action("DEPLOY", "reviewed draft")
+assert request["status"] == "approval_required"
+ticket = request["approval_id"]
 
-# Low-impact → auto-allowed
-result = hitl.check_action("ANSWER", "hello")
-# {"status": "allowed", ...}
-
-# High-impact → requires approval
-result = hitl.check_action("DEPLOY", "production-server")
-# {"status": "approval_required", "approval_id": "abc123", ...}
-
-# Human approves
-hitl.approve(result["approval_id"])
-
-# Execute with exact parameter binding (prevents substitution attacks)
-hitl.execute_approved(result["approval_id"], "DEPLOY", "production-server")
+# Only run this part after an authenticated human approves the request.
+assert hitl.approve(ticket, approved_by="reviewer")[0]
+allowed, reason = hitl.execute_approved(ticket, "DEPLOY", "reviewed draft")
+assert allowed
 ```
-
-**Security features:**
-- Parameter hash binding (SHA-256) - prevents action/payload substitution after approval
-- One-time execution - approvals are consumed after use (no replay)
-- Expiration - approvals expire after 5 minutes
-- Audit ledger - all decisions logged to disk
 
 ---
 
