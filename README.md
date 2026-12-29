@@ -35,6 +35,8 @@ Configured providers receive the input. Blocked requests stay local by default. 
 
 ### Local daemon
 
+From the checkout, `python ss_daemon.py` now delegates to the packaged scanner. Existing local ASGI launchers can use `ss_daemon:app` on loopback. Both paths use the same provider configuration and action mapping. Send one JSON object with a content length. Duplicate fields, non-finite numbers and conflicting lengths are refused. The local service has no built-in authentication. Keep the listener private.
+
 `sovereign-shield-daemon` binds to `127.0.0.1:8765`. It accepts a JSON POST to `/scan` with `input` and an optional `tool_name`. Only mapped tools receive action-specific checks. Other names receive a text check and an explicit `Checked input only` result. A caller must enforce the response and deny transport failures. The loopback server has no user authentication and should stay on a trusted host.
 
 The daemon defaults to no database. Set `SOVEREIGN_SHIELD_DB` to select one. An invalid `VETO_PROVIDER` or missing required key stops startup. Never send sensitive text to a remote model without authorization.
